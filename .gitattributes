@@ -1,0 +1,12 @@
+* text=auto
+
+# Keep shell scripts, Python tools, shaders, and Dockerfiles with LF line endings
+*.sh text eol=lf
+*.py text eol=lf
+*.cmake text eol=lf
+*.cg text eol=lf
+*.ld text eol=lf
+*.Dockerfile text eol=lf
+
+# Binary assets
+*.png binary
