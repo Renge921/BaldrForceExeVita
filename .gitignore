@@ -1,0 +1,22 @@
+# Game assets & generated C++ code (copyright protection)
+/assets/
+/generated/
+/symbols.txt
+
+# Reference repositories
+/ref/
+
+# Build & logs
+/build/
+/logs/
+/saves/
+*.iso
+*.bin
+*.elf
+
+# Python / IDE
+__pycache__/
+*.pyc
+.vscode/
+.vs/
+CMakeUserPresets.json

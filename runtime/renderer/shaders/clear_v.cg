@@ -1,0 +1,7 @@
+// Fullscreen clear vertex shader for PS Vita GXM
+void main(
+    float2 a_pos : POSITION,
+    out float4 o_pos : POSITION
+) {
+    o_pos = float4(a_pos, 1.0, 1.0);
+}

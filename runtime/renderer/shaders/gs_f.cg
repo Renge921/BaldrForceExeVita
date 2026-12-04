@@ -1,0 +1,41 @@
+// PS2 GS -> PS Vita GXM General Fragment Shader (alpha-test fallback)
+// Uses non-dependent tex2D fetch and half-precision color math.
+
+half4 main(
+    float2 v_uv  : TEXCOORD0,
+    half4  v_col : COLOR0,
+    uniform sampler2D u_tex : TEXUNIT0,
+    uniform float4 u_flags,      // x: textured (0/1), y: modulate (0/1), z: atest_en (0/1), w: atst (0..7)
+    uniform float4 u_alpha_ref   // x: aref (0..128)
+) : COLOR {
+    half4 tex = tex2D(u_tex, v_uv);
+    half4 out_col;
+    if (u_flags.x > 0.5) {
+        if (u_flags.y > 0.5) {
+            out_col = min(tex * (v_col * 2.0h), half4(1.0h, 1.0h, 1.0h, 1.0h));
+        } else {
+            out_col = tex;
+        }
+    } else {
+        out_col = half4(v_col.rgb, min(v_col.a * 2.0h, 1.0h));
+    }
+
+    if (u_flags.z > 0.5) {
+        int atst = (int)(u_flags.w + 0.5);
+        float a = (float)out_col.a * 128.0;
+        float ref = u_alpha_ref.x;
+        bool alpha_ok = true;
+        if      (atst == 0) alpha_ok = false;
+        else if (atst == 2) alpha_ok = (a <  ref);
+        else if (atst == 3) alpha_ok = (a <= ref);
+        else if (atst == 4) alpha_ok = (abs(a - ref) < 0.5);
+        else if (atst == 5) alpha_ok = (a >= ref);
+        else if (atst == 6) alpha_ok = (a >  ref);
+        else if (atst == 7) alpha_ok = (abs(a - ref) >= 0.5);
+        if (!alpha_ok) {
+            discard;
+        }
+    }
+
+    return out_col;
+}

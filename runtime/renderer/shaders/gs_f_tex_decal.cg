@@ -1,0 +1,9 @@
+// PS2 GS -> PS Vita GXM Specialized Fragment Shader: Textured DECAL (no alpha test)
+// - Non-dependent tex2D fetch, no discard (HSR enabled), zero fragment uniforms
+
+half4 main(
+    float2 v_uv : TEXCOORD0,
+    uniform sampler2D u_tex : TEXUNIT0
+) : COLOR {
+    return tex2D(u_tex, v_uv);
+}

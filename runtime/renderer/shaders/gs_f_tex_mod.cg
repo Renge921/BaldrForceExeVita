@@ -1,0 +1,13 @@
+// PS2 GS -> PS Vita GXM Specialized Fragment Shader: Textured 2x MODULATE (no alpha test)
+// - Non-dependent tex2D fetch (hardware pre-fetch before USSE execution)
+// - No discard (preserves SGX543 Hidden Surface Removal)
+// - Half-precision color math, zero fragment uniforms
+
+half4 main(
+    float2 v_uv  : TEXCOORD0,
+    half4  v_col : COLOR0,
+    uniform sampler2D u_tex : TEXUNIT0
+) : COLOR {
+    half4 tex = tex2D(u_tex, v_uv);
+    return min(tex * (v_col * 2.0h), half4(1.0h, 1.0h, 1.0h, 1.0h));
+}

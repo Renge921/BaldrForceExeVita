@@ -1,0 +1,8 @@
+// PS2 GS -> PS Vita GXM Specialized Fragment Shader: Untextured Vertex Color (no alpha test)
+// - No texture fetch, no discard (HSR enabled), half-precision, zero fragment uniforms
+
+half4 main(
+    half4 v_col : COLOR0
+) : COLOR {
+    return half4(v_col.rgb, min(v_col.a * 2.0h, 1.0h));
+}
