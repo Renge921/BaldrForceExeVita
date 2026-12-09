@@ -134,6 +134,10 @@ L_001c216c:
     ctx.set_u32(15, ctx.u32(11) + ctx.u32(12));
     ctx.set_u32(11, 0x003c0000u);
     ctx.set_u32(14, ctx.u32(10) + ctx.u32(13));
+    const bool is_full_battle_vp = (ee_r32(_ram, _mem, (ctx.u32(19) + static_cast<uint32_t>(20))) == 480u);
+    if (is_full_battle_vp) {
+        hle_set_battle_camera(static_cast<int32_t>(ctx.u32(15)), static_cast<int32_t>(ctx.u32(14)));
+    }
     ctx.set_u32(11, ctx.u32(11) + static_cast<uint32_t>(-16944));
     ctx.set_s32(18, ctx.s32(15) >> 4);
     ctx.f[20].u = ee_r32(_ram, _mem, ctx.u32(11));
@@ -187,6 +191,20 @@ L_001c216c:
     ee_w32_ram(_ram, (ctx.u32(29) + static_cast<uint32_t>(272)), ctx.u32(12));
     ctx.set_u32(20, ctx.u32(13) + static_cast<uint32_t>(16));
     ctx.set_u32(13, ee_r32_ram(_ram, (ctx.u32(29) + static_cast<uint32_t>(272))));
+
+    // Tag floor tilemap draws with +512.0f Z so GxmRenderer can apply coherent camera-delta 60fps scrolling
+    constexpr uint32_t kH3dCurZAddr = 0x00518948u;
+    constexpr float kBattleBgZTagOffset = 512.0f;
+    if (is_full_battle_vp) {
+        uint32_t zb = ee_r32(_ram, _mem, kH3dCurZAddr);
+        float zf = 0.0f;
+        std::memcpy(&zf, &zb, sizeof(float));
+        if (zf < 384.0f) {
+            zf += kBattleBgZTagOffset;
+            std::memcpy(&zb, &zf, sizeof(float));
+            ee_w32(_ram, _mem, kH3dCurZAddr, zb);
+        }
+    }
 
 L_001c2248:
     ctx.set_u64(17, ctx.u64(0) + ctx.u64(0));
@@ -522,6 +540,16 @@ L_001c25b8:
     }
 
 L_001c2610:
+    if (is_full_battle_vp) {
+        uint32_t zb = ee_r32(_ram, _mem, kH3dCurZAddr);
+        float zf = 0.0f;
+        std::memcpy(&zf, &zb, sizeof(float));
+        if (zf >= 384.0f) {
+            zf -= kBattleBgZTagOffset;
+            std::memcpy(&zb, &zf, sizeof(float));
+            ee_w32(_ram, _mem, kH3dCurZAddr, zb);
+        }
+    }
     ctx.set_u32(31, 0x001c2618u);
     ctx.f[21].u = ctx.u32(0);
     dispatch_indirect_call(ctx, 0x0011ce28u);

@@ -3,6 +3,8 @@
 #include "renderer.h"
 #include "display_transform.h"
 #include "overlay_ui.h"
+#include "gotf_font.h"
+#include "weapon_chart.h"
 #include "generated_shaders.h"
 #include "png_writer.h"
 #include "../video/mpeg2_decoder.h"
@@ -169,6 +171,7 @@ struct GxmDrawCmd {
     uint64_t         tex_key = 0;
     bool             textured = false;
     bool             modulate = false;
+    bool             is_battle_bg = false;
     GsBlendState     blend{};
     GsAlphaTestState atest{};
     GsDepthTestState dtest{};
@@ -178,6 +181,11 @@ struct GxmFramePacket {
     bool reset_arena = false;
     bool has_game_draws = false;
     int  extra_vsyncs = 0;
+    bool battle_cam_valid = false;
+    int32_t battle_cam_x = 0;
+    int32_t battle_cam_y = 0;
+    float battle_sx = 1.0f;
+    float battle_sy = 1.0f;
     bool is_movie_frame = false;
     bool movie_is_yuv = false;
     bool movie_interlaced = false;
@@ -435,7 +443,7 @@ public:
         dummy_tex_uid_ = -1; dummy_tex_data_ = nullptr;
         if (patcher_) {
             if (gs_vp_) sceGxmShaderPatcherReleaseVertexProgram(patcher_, gs_vp_);
-            for (int b = 0; b < 3; ++b) {
+            for (int b = 0; b < 4; ++b) {
                 if (gs_fp_atest_[b])     sceGxmShaderPatcherReleaseFragmentProgram(patcher_, gs_fp_atest_[b]);
                 if (gs_fp_tex_mod_[b])   sceGxmShaderPatcherReleaseFragmentProgram(patcher_, gs_fp_tex_mod_[b]);
                 if (gs_fp_tex_decal_[b]) sceGxmShaderPatcherReleaseFragmentProgram(patcher_, gs_fp_tex_decal_[b]);
@@ -566,6 +574,15 @@ public:
 #if BFE_HAS_COMPILED_GXM_SHADERS
         if (render_thread_running_) {
             GxmFramePacket& pkt = packets_[cur_pkt_idx_];
+            pkt.battle_cam_valid = frame_disp_cfg_.battle_cam_valid;
+            pkt.battle_cam_x     = frame_disp_cfg_.battle_cam_x;
+            pkt.battle_cam_y     = frame_disp_cfg_.battle_cam_y;
+            if (pkt.battle_cam_valid) {
+                const ScreenTransform2D btr =
+                    compute_screen_transform(kVitaWidth, kVitaHeight, frame_disp_cfg_, true);
+                pkt.battle_sx = btr.sx;
+                pkt.battle_sy = btr.sy;
+            }
             if (!pkt.is_movie_frame && pkt.has_game_draws) {
                 emit_wallpaper_and_overlay_to_packet();
             }
@@ -603,6 +620,11 @@ public:
             next.reset_arena = false;
             next.has_game_draws = false;
             next.extra_vsyncs = 0;
+            next.battle_cam_valid = false;
+            next.battle_cam_x = 0;
+            next.battle_cam_y = 0;
+            next.battle_sx = 1.0f;
+            next.battle_sy = 1.0f;
             next.is_movie_frame = false;
             next.movie_w = 0;
             next.movie_h = 0;
@@ -803,6 +825,7 @@ public:
             pkt.has_game_draws = true;
             GxmVertex* __restrict dst = pkt.verts.get() + start;
             const float* __restrict lut = u8_to_float_;
+            const bool is_battle_bg = (verts[0].z <= -1.5f);
             const bool is_bg = is_adv_wide_bg_layer(verts, count, textured, frame_disp_cfg_, adv_ui_started_);
             const ScreenTransform2D tr = compute_screen_transform(kVitaWidth, kVitaHeight, frame_disp_cfg_, is_bg);
             for (size_t i = 0; i < count; ++i) {
@@ -831,10 +854,12 @@ public:
             }
             uint64_t eff_key = use_tex ? tex_key : 0ull;
             auto can_merge = [&](const GxmDrawCmd& c) {
+                if (c.is_battle_bg != is_battle_bg) return false;
                 if (c.textured != use_tex || (use_tex && c.tex_key != eff_key)) return false;
                 if (c.modulate != modulate) return false;
                 if (c.blend.enabled != blend_.enabled) return false;
-                if (blend_.enabled && (c.blend.b != blend_.b || c.blend.d != blend_.d)) return false;
+                if (blend_.enabled && (c.blend.a != blend_.a || c.blend.b != blend_.b ||
+                                       c.blend.c != blend_.c || c.blend.d != blend_.d)) return false;
                 if (c.dtest.enabled != dtest_.enabled || c.dtest.ztst != dtest_.ztst || c.dtest.zwrite != dtest_.zwrite) return false;
                 if (c.atest.enabled != atest_.enabled) return false;
                 if (atest_.enabled && (c.atest.atst != atest_.atst || c.atest.aref != atest_.aref)) return false;
@@ -843,7 +868,7 @@ public:
             if (!pkt.cmds.empty() && can_merge(pkt.cmds.back())) {
                 pkt.cmds.back().vtx_count += count;
             } else {
-                pkt.cmds.push_back({ start, count, eff_key, use_tex, modulate, blend_, atest_, dtest_ });
+                pkt.cmds.push_back({ start, count, eff_key, use_tex, modulate, is_battle_bg, blend_, atest_, dtest_ });
             }
             return;
         }
@@ -1037,6 +1062,8 @@ private:
                                 width, height, 0);
         sceGxmTextureSetMinFilter(&entry.gxm_tex, SCE_GXM_TEXTURE_FILTER_LINEAR);
         sceGxmTextureSetMagFilter(&entry.gxm_tex, SCE_GXM_TEXTURE_FILTER_LINEAR);
+        sceGxmTextureSetUAddrMode(&entry.gxm_tex, SCE_GXM_TEXTURE_ADDR_CLAMP);
+        sceGxmTextureSetVAddrMode(&entry.gxm_tex, SCE_GXM_TEXTURE_ADDR_CLAMP);
         auto ins = textures_.emplace(key, entry);
         ins.first->second = entry;
         last_tex_key_ = key;
@@ -1047,7 +1074,12 @@ private:
                                                    bool use_tex, bool modulate, bool need_atest) const {
         int b = 0;
         if (blend.enabled) {
-            b = (blend.b == 2 && blend.d == 1) ? 2 : 1;
+            if (blend.b == 2 && blend.d == 1) {
+                // PS2 GS ALPHA_1: (Cs - 0) * Ad + Cd (c=1: DST_ALPHA) vs (Cs - 0) * As + Cd (c=0: SRC_ALPHA)
+                b = (blend.c == 1) ? 3 : 2;
+            } else {
+                b = 1;
+            }
         }
         if (need_atest) return gs_fp_atest_[b];
         if (!use_tex)   return gs_fp_col_[b];
@@ -1114,6 +1146,7 @@ private:
 
     void render_movie_packet_on_gxm(const GxmFramePacket& pkt) {
         prev_valid_ = false;
+        prev_battle_cam_valid_ = false;
         int w = pkt.movie_w;
         int h = pkt.movie_h;
         if (w <= 0 || h <= 0) return;
@@ -1220,18 +1253,42 @@ private:
     void build_interpolated_verts(const GxmFramePacket& pkt, float alpha) {
         size_t n_cur = std::min(pkt.verts_count, static_cast<size_t>(kRingVertCap));
         std::memcpy(interp_verts_.get(), pkt.verts.get(), n_cur * sizeof(GxmVertex));
-        if (!prev_valid_ || prev_verts_count_ == 0 || n_cur == 0) return;
+        interp_verts_count_ = n_cur;
+        interp_cmds_.clear();
+        if (!prev_valid_ || prev_verts_count_ == 0 || n_cur == 0) {
+            interp_cmds_ = pkt.cmds;
+            return;
+        }
+
+        // Compute coherent screen-space scroll vector for battle floor tilemaps.
+        // Battle floor tiles are dynamically split/clipped at viewport edges on every scroll step,
+        // so per-quad UV matching causes edge-tile seams and block flicker. Instead, shift all
+        // previous and current battle-BG tiles by one exact camera delta so edges stay seamlessly covered.
+        bool coherent_bg = false;
+        float bg_dx = 0.0f, bg_dy = 0.0f;
+        if (pkt.battle_cam_valid && prev_battle_cam_valid_) {
+            float d_cam_x = static_cast<float>(pkt.battle_cam_x - prev_battle_cam_x_);
+            float d_cam_y = static_cast<float>(pkt.battle_cam_y - prev_battle_cam_y_);
+            bg_dx = -d_cam_x * pkt.battle_sx;
+            bg_dy = -d_cam_y * (448.0f / 480.0f) * pkt.battle_sy;
+            if (std::fabs(bg_dx) <= 96.0f && std::fabs(bg_dy) <= 96.0f) {
+                coherent_bg = true;
+            }
+        }
+        const bool shift_bg = coherent_bg && (std::fabs(bg_dx) > 0.01f || std::fabs(bg_dy) > 0.01f);
 
         constexpr int kBuckets = 256;
         int heads[kBuckets];
         std::memset(heads, -1, sizeof(heads));
         prev_quads_.clear();
 
-        // Index previous frame quads (6-vertex sprites) by texture key + UV hash
+        // Index previous frame non-BG quads (6-vertex sprites) by texture key + UV hash
         const GxmVertex* pv = prev_verts_.get();
         for (const auto& cmd : prev_cmds_) {
+            if (cmd.is_battle_bg) continue;
             if ((cmd.vtx_count % 6u) != 0 || cmd.vtx_start + cmd.vtx_count > prev_verts_count_) continue;
-            uint8_t fl = (cmd.textured ? 1u : 0u) | (cmd.modulate ? 2u : 0u);
+            uint8_t fl = (cmd.textured ? 1u : 0u) | (cmd.modulate ? 2u : 0u) |
+                         (cmd.blend.enabled ? 4u : 0u) | static_cast<uint8_t>((cmd.blend.c & 3u) << 3);
             for (size_t off = 0; off < cmd.vtx_count; off += 6u) {
                 const GxmVertex* q = pv + cmd.vtx_start + off;
                 float min_x = q[0].x, max_x = q[0].x;
@@ -1267,12 +1324,57 @@ private:
             }
         }
 
-        // Match current frame quads against previous frame (requiring exact UV match to prevent tile-strip flicker)
+        // Match current frame non-BG quads against previous frame; shift battle-BG quads coherently
         GxmVertex* iv = interp_verts_.get();
         constexpr float kMaxDistSq = 64.0f * 64.0f;
+        const float prev_bg_sx = alpha * bg_dx;
+        const float prev_bg_sy = alpha * bg_dy;
+        const float cur_bg_sx  = -(1.0f - alpha) * bg_dx;
+        const float cur_bg_sy  = -(1.0f - alpha) * bg_dy;
+        bool emitted_prev_bg = false;
+
+        interp_cmds_.reserve(pkt.cmds.size() + (shift_bg ? 64u : 0u));
         for (const auto& cmd : pkt.cmds) {
+            if (cmd.is_battle_bg) {
+                if (shift_bg) {
+                    if (!emitted_prev_bg) {
+                        emitted_prev_bg = true;
+                        for (const auto& pcmd : prev_cmds_) {
+                            if (!pcmd.is_battle_bg || pcmd.vtx_count == 0 ||
+                                pcmd.vtx_start + pcmd.vtx_count > prev_verts_count_) {
+                                continue;
+                            }
+                            if (interp_verts_count_ + pcmd.vtx_count > kRingVertCap) break;
+                            size_t dst_start = interp_verts_count_;
+                            GxmVertex* dst = iv + dst_start;
+                            const GxmVertex* src = pv + pcmd.vtx_start;
+                            for (size_t k = 0; k < pcmd.vtx_count; ++k) {
+                                dst[k] = src[k];
+                                dst[k].x += prev_bg_sx;
+                                dst[k].y += prev_bg_sy;
+                            }
+                            interp_verts_count_ += pcmd.vtx_count;
+                            GxmDrawCmd moved = pcmd;
+                            moved.vtx_start = dst_start;
+                            interp_cmds_.push_back(moved);
+                        }
+                    }
+                    if (cmd.vtx_start + cmd.vtx_count <= n_cur) {
+                        GxmVertex* dst = iv + cmd.vtx_start;
+                        for (size_t k = 0; k < cmd.vtx_count; ++k) {
+                            dst[k].x += cur_bg_sx;
+                            dst[k].y += cur_bg_sy;
+                        }
+                    }
+                }
+                interp_cmds_.push_back(cmd);
+                continue;
+            }
+
+            interp_cmds_.push_back(cmd);
             if ((cmd.vtx_count % 6u) != 0 || cmd.vtx_start + cmd.vtx_count > n_cur) continue;
-            uint8_t fl = (cmd.textured ? 1u : 0u) | (cmd.modulate ? 2u : 0u);
+            uint8_t fl = (cmd.textured ? 1u : 0u) | (cmd.modulate ? 2u : 0u) |
+                         (cmd.blend.enabled ? 4u : 0u) | static_cast<uint8_t>((cmd.blend.c & 3u) << 3);
             for (size_t off = 0; off < cmd.vtx_count; off += 6u) {
                 GxmVertex* q = iv + cmd.vtx_start + off;
                 float min_x = q[0].x, max_x = q[0].x;
@@ -1453,6 +1555,7 @@ private:
             last_tex_ptr_ = nullptr;
             tex_arena_used_ = 0;
             prev_valid_ = false;
+            prev_battle_cam_valid_ = false;
         }
         for (const auto& up : pkt.uploads) {
             if (up.reset_before) {
@@ -1463,6 +1566,7 @@ private:
                 last_tex_ptr_ = nullptr;
                 tex_arena_used_ = 0;
                 prev_valid_ = false;
+                prev_battle_cam_valid_ = false;
             }
             if (up.pixels) {
                 upload_texture_gxm(up.key, up.w, up.h, up.pixels);
@@ -1488,7 +1592,7 @@ private:
             for (int step = 1; step <= extra; ++step) {
                 float alpha = static_cast<float>(step) / static_cast<float>(extra + 1);
                 build_interpolated_verts(pkt, alpha);
-                submit_scene_with_verts(interp_verts_.get(), pkt.verts_count, pkt.cmds);
+                submit_scene_with_verts(interp_verts_.get(), interp_verts_count_, interp_cmds_);
             }
         } else if (extra > 0) {
             for (int step = 0; step < extra; ++step) {
@@ -1510,6 +1614,9 @@ private:
             prev_verts_count_ = n_snap;
             prev_cmds_ = pkt.cmds;
             prev_valid_ = (n_snap > 0);
+            prev_battle_cam_valid_ = (n_snap > 0) && pkt.battle_cam_valid;
+            prev_battle_cam_x_ = pkt.battle_cam_x;
+            prev_battle_cam_y_ = pkt.battle_cam_y;
         }
 
         uint64_t t_end = sceKernelGetProcessTimeWide();
@@ -1765,7 +1872,7 @@ private:
         if (sceGxmShaderPatcherCreateVertexProgram(patcher_, gs_v_id_, attrs, 3, &stream, 1, &gs_vp_) < 0)
             return false;
 
-        // Standard alpha blend & additive blend infos
+        // Standard alpha blend, SrcAlpha additive, and DstAlpha additive (2-pass ADV stand/face mask compositing)
         SceGxmBlendInfo alpha_bi{};
         alpha_bi.colorMask = SCE_GXM_COLOR_MASK_ALL;
         alpha_bi.colorFunc = SCE_GXM_BLEND_FUNC_ADD;
@@ -1777,10 +1884,13 @@ private:
         SceGxmBlendInfo add_bi = alpha_bi;
         add_bi.colorSrc = SCE_GXM_BLEND_FACTOR_SRC_ALPHA;
         add_bi.colorDst = SCE_GXM_BLEND_FACTOR_ONE;
-        const SceGxmBlendInfo* blend_infos[3] = { nullptr, &alpha_bi, &add_bi };
+        SceGxmBlendInfo dst_alpha_add_bi = alpha_bi;
+        dst_alpha_add_bi.colorSrc = SCE_GXM_BLEND_FACTOR_DST_ALPHA;
+        dst_alpha_add_bi.colorDst = SCE_GXM_BLEND_FACTOR_ONE;
+        const SceGxmBlendInfo* blend_infos[4] = { nullptr, &alpha_bi, &add_bi, &dst_alpha_add_bi };
 
-        auto patch_3 = [&](SceGxmShaderPatcherId id, SceGxmFragmentProgram* out[3]) -> bool {
-            for (int b = 0; b < 3; ++b) {
+        auto patch_4 = [&](SceGxmShaderPatcherId id, SceGxmFragmentProgram* out[4]) -> bool {
+            for (int b = 0; b < 4; ++b) {
                 if (sceGxmShaderPatcherCreateFragmentProgram(
                         patcher_, id, SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
                         SCE_GXM_MULTISAMPLE_NONE, blend_infos[b], v_prog, &out[b]) < 0)
@@ -1788,10 +1898,10 @@ private:
             }
             return true;
         };
-        if (!patch_3(gs_f_id_, gs_fp_atest_)) return false;
-        if (!patch_3(gs_f_tex_mod_id_, gs_fp_tex_mod_)) return false;
-        if (!patch_3(gs_f_tex_decal_id_, gs_fp_tex_decal_)) return false;
-        if (!patch_3(gs_f_col_id_, gs_fp_col_)) return false;
+        if (!patch_4(gs_f_id_, gs_fp_atest_)) return false;
+        if (!patch_4(gs_f_tex_mod_id_, gs_fp_tex_mod_)) return false;
+        if (!patch_4(gs_f_tex_decal_id_, gs_fp_tex_decal_)) return false;
+        if (!patch_4(gs_f_col_id_, gs_fp_col_)) return false;
 
         // Fullscreen clear shader
         const auto* cv_prog = reinterpret_cast<const SceGxmProgram*>(g_gxm_clear_v_gxp);
@@ -2025,10 +2135,10 @@ private:
     SceGxmShaderPatcherId  gs_f_tex_decal_id_ = nullptr;
     SceGxmShaderPatcherId  gs_f_col_id_       = nullptr;
     SceGxmVertexProgram*   gs_vp_             = nullptr;
-    SceGxmFragmentProgram* gs_fp_atest_[3]     = {};
-    SceGxmFragmentProgram* gs_fp_tex_mod_[3]   = {};
-    SceGxmFragmentProgram* gs_fp_tex_decal_[3] = {};
-    SceGxmFragmentProgram* gs_fp_col_[3]       = {};
+    SceGxmFragmentProgram* gs_fp_atest_[4]     = {};
+    SceGxmFragmentProgram* gs_fp_tex_mod_[4]   = {};
+    SceGxmFragmentProgram* gs_fp_tex_decal_[4] = {};
+    SceGxmFragmentProgram* gs_fp_col_[4]       = {};
     const SceGxmProgramParameter* u_viewport_  = nullptr;
     const SceGxmProgramParameter* u_flags_     = nullptr;
     const SceGxmProgramParameter* u_alpha_ref_ = nullptr;
@@ -2121,9 +2231,14 @@ private:
     std::unique_ptr<GxmVertex[]> prev_verts_;
     std::unique_ptr<GxmVertex[]> interp_verts_;
     size_t                       prev_verts_count_ = 0;
+    size_t                       interp_verts_count_ = 0;
     std::vector<GxmDrawCmd>      prev_cmds_;
+    std::vector<GxmDrawCmd>      interp_cmds_;
     std::vector<PrevQuadRef>     prev_quads_;
     bool                         prev_valid_ = false;
+    bool                         prev_battle_cam_valid_ = false;
+    int32_t                      prev_battle_cam_x_ = 0;
+    int32_t                      prev_battle_cam_y_ = 0;
     bool                         has_presented_game_frame_ = false;
 
     // Dedicated double-buffered streaming movie textures (owned by Core 1 render thread)
@@ -2154,9 +2269,15 @@ private:
     uint64_t               wp_tex_key_ = 0;
     uint64_t               menu_tex_key_ = 0;
     uint64_t               menu_sig_ = 0;
+    uint64_t               confirm_tex_key_ = 0;
+    uint64_t               confirm_sig_ = 0;
+    uint64_t               chart_tex_key_ = 0;
+    uint64_t               chart_sig_ = 0;
     uint64_t               toast_tex_key_ = 0;
     std::string            toast_cached_text_;
     std::vector<uint32_t>  overlay_menu_rgba_;
+    std::vector<uint32_t>  overlay_confirm_rgba_;
+    std::vector<uint32_t>  overlay_chart_rgba_;
     std::vector<uint32_t>  overlay_toast_rgba_;
 
     void append_native_quad_to_packet(float x0, float y0, float x1, float y1,
@@ -2180,7 +2301,7 @@ private:
         GsDepthTestState dt{};
         dt.enabled = false;
         dt.zwrite = false;
-        pkt.cmds.push_back({ start, 6u, tex_key, true, false, bl, at, dt });
+        pkt.cmds.push_back({ start, 6u, tex_key, true, false, false, bl, at, dt });
     }
 
     void emit_wallpaper_and_overlay_to_packet() {
@@ -2203,26 +2324,73 @@ private:
             }
         }
 
-        // 2. Lightweight settings overlay menu (L1+R1+SELECT)
-        if (disp_cfg_.overlay.open) {
-            uint64_t sig = (static_cast<uint64_t>(disp_cfg_.overlay.cursor) << 8) |
-                           (static_cast<uint64_t>(app_cfg_.adv_display_mode == AdvDisplayMode::WIDE_16_9 ? 1 : 0) << 0) |
-                           (static_cast<uint64_t>(app_cfg_.battle_widescreen ? 1 : 0) << 1) |
-                           (static_cast<uint64_t>(app_cfg_.touch_enabled ? 1 : 0) << 2) |
-                           (static_cast<uint64_t>(app_cfg_.wallpaper_enabled ? 1 : 0) << 3) | 0x10000ull;
-            if (sig != menu_sig_ || menu_tex_key_ == 0 || !known_tex_contains(menu_tex_key_)) {
-                menu_sig_ = sig;
-                menu_tex_key_ = 0xBEEF000000020000ull + (++wp_gen_);
-                OverlayUiCanvas::render_menu(disp_cfg_, app_cfg_, overlay_menu_rgba_);
-                upload_texture(menu_tex_key_, OverlayUiCanvas::kMenuW, OverlayUiCanvas::kMenuH,
-                               overlay_menu_rgba_.data());
+        // 2. Weapon development chart (opened from overlay menu) OR lightweight settings overlay menu (L1+R1+SELECT)
+        if (disp_cfg_.overlay.chart_open) {
+            const uint64_t csig = disp_cfg_.overlay.chart_snapshot.status_hash ^
+                                  (static_cast<uint64_t>(disp_cfg_.overlay.chart_tab & 0xF) << 56) ^
+                                  (static_cast<uint64_t>(disp_cfg_.overlay.chart_selected_id & 0xFF) << 48) ^
+                                  (global_gotf_font().is_loaded() ? 0x5500000000000000ull : 0xAA00000000000000ull);
+            if (csig != chart_sig_ || chart_tex_key_ == 0 || !known_tex_contains(chart_tex_key_)) {
+                chart_sig_ = csig;
+                chart_tex_key_ = 0xBEEF000000050000ull + (++wp_gen_);
+                OverlayUiCanvas::render_weapon_chart(disp_cfg_.overlay, global_weapon_chart_data(),
+                                                     global_gotf_font(), overlay_chart_rgba_);
+                upload_texture(chart_tex_key_, OverlayUiCanvas::kChartW, OverlayUiCanvas::kChartH,
+                               overlay_chart_rgba_.data());
             }
-            if (known_tex_contains(menu_tex_key_)) {
-                float mx = (static_cast<float>(kVitaWidth) - OverlayUiCanvas::kMenuW) * 0.5f;
-                float my = (static_cast<float>(kVitaHeight) - OverlayUiCanvas::kMenuH) * 0.5f;
-                append_native_quad_to_packet(mx, my,
-                                             mx + OverlayUiCanvas::kMenuW, my + OverlayUiCanvas::kMenuH,
-                                             0.0f, 0.0f, 1.0f, 1.0f, menu_tex_key_, true);
+            if (known_tex_contains(chart_tex_key_)) {
+                float cx = (static_cast<float>(kVitaWidth) - OverlayUiCanvas::kChartW) * 0.5f;
+                float cy = (static_cast<float>(kVitaHeight) - OverlayUiCanvas::kChartH) * 0.5f;
+                append_native_quad_to_packet(cx, cy,
+                                             cx + OverlayUiCanvas::kChartW, cy + OverlayUiCanvas::kChartH,
+                                             0.0f, 0.0f, 1.0f, 1.0f, chart_tex_key_, true);
+            }
+        } else {
+            if (!overlay_chart_rgba_.empty()) {
+                std::vector<uint32_t>().swap(overlay_chart_rgba_);
+            }
+            if (disp_cfg_.overlay.open) {
+                uint64_t sig = (static_cast<uint64_t>(disp_cfg_.overlay.cursor) << 8) |
+                               (static_cast<uint64_t>(app_cfg_.adv_display_mode == AdvDisplayMode::WIDE_16_9 ? 1 : 0) << 0) |
+                               (static_cast<uint64_t>(app_cfg_.battle_widescreen ? 1 : 0) << 1) |
+                               (static_cast<uint64_t>(app_cfg_.touch_enabled ? 1 : 0) << 2) |
+                               (static_cast<uint64_t>(app_cfg_.wallpaper_enabled ? 1 : 0) << 3) |
+                               (static_cast<uint64_t>(app_cfg_.voice_continue ? 1 : 0) << 4) | 0x10000ull;
+                if (sig != menu_sig_ || menu_tex_key_ == 0 || !known_tex_contains(menu_tex_key_)) {
+                    menu_sig_ = sig;
+                    menu_tex_key_ = 0xBEEF000000020000ull + (++wp_gen_);
+                    OverlayUiCanvas::render_menu(disp_cfg_, app_cfg_, overlay_menu_rgba_);
+                    upload_texture(menu_tex_key_, OverlayUiCanvas::kMenuW, OverlayUiCanvas::kMenuH,
+                                   overlay_menu_rgba_.data());
+                }
+                if (known_tex_contains(menu_tex_key_)) {
+                    float mx = (static_cast<float>(kVitaWidth) - OverlayUiCanvas::kMenuW) * 0.5f;
+                    float my = (static_cast<float>(kVitaHeight) - OverlayUiCanvas::kMenuH) * 0.5f;
+                    append_native_quad_to_packet(mx, my,
+                                                 mx + OverlayUiCanvas::kMenuW, my + OverlayUiCanvas::kMenuH,
+                                                 0.0f, 0.0f, 1.0f, 1.0f, menu_tex_key_, true);
+                }
+            }
+        }
+
+        // 2b. Confirmation dialog overlay (e.g. Backlog Jump OK / CANCEL)
+        if (disp_cfg_.overlay.confirm_open) {
+            uint64_t csig = (static_cast<uint64_t>(disp_cfg_.overlay.confirm_cursor) << 16) |
+                            (static_cast<uint64_t>(disp_cfg_.overlay.confirm_backlog_idx & 0xFFFF) << 0) |
+                            0x200000000ull;
+            if (csig != confirm_sig_ || confirm_tex_key_ == 0 || !known_tex_contains(confirm_tex_key_)) {
+                confirm_sig_ = csig;
+                confirm_tex_key_ = 0xBEEF000000040000ull + (++wp_gen_);
+                OverlayUiCanvas::render_confirm(disp_cfg_.overlay, overlay_confirm_rgba_);
+                upload_texture(confirm_tex_key_, OverlayUiCanvas::kConfirmW, OverlayUiCanvas::kConfirmH,
+                               overlay_confirm_rgba_.data());
+            }
+            if (known_tex_contains(confirm_tex_key_)) {
+                float cx = (static_cast<float>(kVitaWidth) - OverlayUiCanvas::kConfirmW) * 0.5f;
+                float cy = (static_cast<float>(kVitaHeight) - OverlayUiCanvas::kConfirmH) * 0.5f;
+                append_native_quad_to_packet(cx, cy,
+                                             cx + OverlayUiCanvas::kConfirmW, cy + OverlayUiCanvas::kConfirmH,
+                                             0.0f, 0.0f, 1.0f, 1.0f, confirm_tex_key_, true);
             }
         }
 

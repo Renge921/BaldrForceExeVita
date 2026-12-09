@@ -1,5 +1,6 @@
 #pragma once
 
+#include "weapon_chart.h"
 #include <cstdint>
 #include <string>
 
@@ -23,6 +24,7 @@ struct AppConfig {
     bool           touch_enabled     = true;
     bool           battle_widescreen = true;
     bool           wallpaper_enabled = true;
+    bool           voice_continue    = false;
     std::string    wallpaper_path;
 
     bool load(const std::string& path);
@@ -31,9 +33,24 @@ struct AppConfig {
 
 struct OverlayMenuState {
     bool        open = false;
-    int         cursor = 0; // 0: ADV Display, 1: ADV Touch, 2: 4:3 Wallpaper, 3: Close
+    int         cursor = 0; // 0: ADV Display, 1: ADV Touch, 2: 4:3 Wallpaper, 3: Voice Continue, 4: Weapon Chart, 5: Close
+    bool        confirm_open = false;
+    int         confirm_cursor = 0; // 0: OK, 1: CANCEL
+    int         confirm_backlog_idx = -1;
+    std::string confirm_title;
+    std::string confirm_msg;
+    bool        chart_open = false;
+    int         chart_tab = 0;         // 0: ALL, 1: MELEE, 2: SHOT
+    int         chart_selected_id = 0; // 0..62
+    WeaponChartSnapshot chart_snapshot{};
     std::string toast_text;
     int         toast_frames = 0;
+};
+
+enum class ConfirmResult : int {
+    None      = 0,
+    Confirmed = 1,
+    Cancelled = 2,
 };
 
 // Battle true widescreen virtual width: 640 * (960/544) / (4/3) = 847.06 -> 848 (53 tiles of 16px)
@@ -49,6 +66,9 @@ struct DisplayConfig {
     bool             battle_widescreen   = true;   // Always true: battle always expands horizontally
     bool             wallpaper_enabled   = true;
     float            battle_virt_w       = 640.0f; // 848.0 when in Battle or EventBattle, else 640.0
+    bool             battle_cam_valid    = false;  // True on frames where hle_battle_draw_map drew 480p map
+    int32_t          battle_cam_x        = 0;      // World camera X (pixels, including shake offset)
+    int32_t          battle_cam_y        = 0;      // World camera Y (pixels, including shake offset)
     float            adv_ui_z_thresh     = 0.5f;   // Z threshold separating background/stand from message UI
     OverlayMenuState overlay{};
 };
@@ -81,6 +101,19 @@ public:
     void tick_frame();
 
     bool is_menu_open() const { return disp_.overlay.open; }
+    bool is_confirm_open() const { return disp_.overlay.confirm_open; }
+    bool is_chart_open() const { return disp_.overlay.chart_open; }
+    bool is_any_overlay_open() const { return disp_.overlay.open || disp_.overlay.confirm_open || disp_.overlay.chart_open; }
+    int  confirm_backlog_idx() const { return disp_.overlay.confirm_backlog_idx; }
+
+    void open_weapon_chart();
+    void close_weapon_chart();
+    void set_weapon_chart_snapshot(const WeaponChartSnapshot& snap);
+
+    void open_jump_confirm(int backlog_idx);
+    void close_confirm();
+    ConfirmResult consume_confirm_result(int* out_backlog_idx = nullptr);
+
     float adv_scroll_y() const { return disp_.adv_scroll_y; }
     void set_adv_scroll_y(float y);
 
@@ -89,11 +122,15 @@ private:
     AppConfig     cfg_{};
     DisplayConfig disp_{};
 
-    uint16_t prev_buttons_ = 0;
-    int      select_hold_frames_ = 0;
-    bool     select_hold_fired_  = false;
-    bool     combo_latch_        = false;
-    SceneMode prev_scene_        = SceneMode::Other;
+    uint16_t      prev_buttons_ = 0;
+    int           select_hold_frames_ = 0;
+    bool          select_hold_fired_  = false;
+    bool          combo_latch_        = false;
+    SceneMode     prev_scene_        = SceneMode::Other;
+    ConfirmResult confirm_result_    = ConfirmResult::None;
+    int           confirmed_backlog_idx_ = -1;
+    uint16_t      chart_repeat_dir_   = 0;
+    int           chart_repeat_frames_ = 0;
 
     void sync_display_from_config();
     void save_config();

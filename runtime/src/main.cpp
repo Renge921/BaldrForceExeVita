@@ -2,6 +2,7 @@
 #include "memory.h"
 #include "disc_fs.h"
 #include "app_config.h"
+#include "weapon_chart.h"
 #include "gs_state.h"
 #include "vif1_vu1.h"
 #include "renderer.h"
@@ -234,6 +235,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    bfe::init_weapon_chart_assets(&disc_fs, &mem);
     bfe::hle_init(hle_cfg);
 
     auto start_fn = bfe::lookup_recomp_func(entry_addr);

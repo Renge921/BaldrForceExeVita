@@ -3,6 +3,8 @@
 #include "renderer.h"
 #include "display_transform.h"
 #include "overlay_ui.h"
+#include "gotf_font.h"
+#include "weapon_chart.h"
 #include "png_writer.h"
 #include <SDL2/SDL.h>
 #define GL_GLEXT_PROTOTYPES
@@ -21,6 +23,8 @@ namespace {
 constexpr uint64_t kWallpaperTexKey   = 0xBEEF000000000010ull;
 constexpr uint64_t kOverlayMenuKey    = 0xBEEF000000000011ull;
 constexpr uint64_t kOverlayToastKey   = 0xBEEF000000000012ull;
+constexpr uint64_t kOverlayConfirmKey = 0xBEEF000000000013ull;
+constexpr uint64_t kOverlayChartKey   = 0xBEEF000000000014ull;
 
 const char* kVertShaderSrc = R"(
 #version 330 core
@@ -187,13 +191,29 @@ public:
     }
 
     void draw_overlay_if_needed() {
-        if (disp_cfg_.overlay.open) {
+        if (disp_cfg_.overlay.chart_open) {
+            OverlayUiCanvas::render_weapon_chart(disp_cfg_.overlay, global_weapon_chart_data(),
+                                                 global_gotf_font(), chart_rgba_);
+            upload_texture(kOverlayChartKey, OverlayUiCanvas::kChartW, OverlayUiCanvas::kChartH, chart_rgba_.data());
+            float cx = (static_cast<float>(width_) - OverlayUiCanvas::kChartW) * 0.5f;
+            float cy = (static_cast<float>(height_) - OverlayUiCanvas::kChartH) * 0.5f;
+            draw_native_quad(cx, cy, cx + OverlayUiCanvas::kChartW, cy + OverlayUiCanvas::kChartH,
+                             kOverlayChartKey, true);
+        } else if (disp_cfg_.overlay.open) {
             OverlayUiCanvas::render_menu(disp_cfg_, app_cfg_, menu_rgba_);
             upload_texture(kOverlayMenuKey, OverlayUiCanvas::kMenuW, OverlayUiCanvas::kMenuH, menu_rgba_.data());
             float mx = (static_cast<float>(width_) - OverlayUiCanvas::kMenuW) * 0.5f;
             float my = (static_cast<float>(height_) - OverlayUiCanvas::kMenuH) * 0.5f;
             draw_native_quad(mx, my, mx + OverlayUiCanvas::kMenuW, my + OverlayUiCanvas::kMenuH,
                              kOverlayMenuKey, true);
+        }
+        if (disp_cfg_.overlay.confirm_open) {
+            OverlayUiCanvas::render_confirm(disp_cfg_.overlay, confirm_rgba_);
+            upload_texture(kOverlayConfirmKey, OverlayUiCanvas::kConfirmW, OverlayUiCanvas::kConfirmH, confirm_rgba_.data());
+            float cx = (static_cast<float>(width_) - OverlayUiCanvas::kConfirmW) * 0.5f;
+            float cy = (static_cast<float>(height_) - OverlayUiCanvas::kConfirmH) * 0.5f;
+            draw_native_quad(cx, cy, cx + OverlayUiCanvas::kConfirmW, cy + OverlayUiCanvas::kConfirmH,
+                             kOverlayConfirmKey, true);
         }
         if (disp_cfg_.overlay.toast_frames > 0 && !disp_cfg_.overlay.toast_text.empty()) {
             if (disp_cfg_.overlay.toast_text != cached_toast_text_) {
@@ -235,6 +255,8 @@ public:
 
     void clear(uint8_t r, uint8_t g, uint8_t b, uint8_t a) override {
         glDisable(GL_SCISSOR_TEST);
+        glDepthMask(GL_TRUE);
+        glClearDepth(0.0);
         glClearColor(r / 255.0f, g / 255.0f, b / 255.0f, a / 255.0f);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     }
@@ -247,7 +269,12 @@ public:
     void set_blend(const GsBlendState& blend) override {
         if (blend.enabled) {
             glEnable(GL_BLEND);
-            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            if (blend.b == 2 && blend.d == 1) {
+                GLenum src_rgb = (blend.c == 1) ? GL_DST_ALPHA : GL_SRC_ALPHA;
+                glBlendFuncSeparate(src_rgb, GL_ONE, GL_ONE, GL_ZERO);
+            } else {
+                glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ZERO);
+            }
         } else {
             glDisable(GL_BLEND);
         }
@@ -363,6 +390,8 @@ private:
     bool has_wallpaper_ = false;
     std::string cached_toast_text_;
     std::vector<uint32_t> menu_rgba_;
+    std::vector<uint32_t> confirm_rgba_;
+    std::vector<uint32_t> chart_rgba_;
     std::vector<uint32_t> toast_rgba_;
     std::vector<GsVertex> xform_verts_;
     std::unordered_map<uint64_t, GLuint> tex_map_;

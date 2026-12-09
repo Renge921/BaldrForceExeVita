@@ -1,7 +1,10 @@
 #include "overlay_ui.h"
+#include "gotf_font.h"
+#include "weapon_chart.h"
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <cstring>
 
 namespace bfe {
@@ -65,6 +68,7 @@ static const Glyph5x7 kFont5x7[] = {
     { '.', { 0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C } },
     { ',', { 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x08 } },
     { '!', { 0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04 } },
+    { '?', { 0x0E, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04 } },
     { '=', { 0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00 } },
 };
 
@@ -140,20 +144,24 @@ void OverlayUiCanvas::render_menu(const DisplayConfig& disp, const AppConfig& cf
     fill_rect(buf, kMenuW, kMenuH, 2, 34, kMenuW - 2, 36, kCyanDim);
     draw_text(buf, kMenuW, kMenuH, 16, 11, "BALDR FORCE VITA SETTINGS", kCyan, 2);
 
-    const char* labels[4] = {
+    const char* labels[6] = {
         "ADV DISPLAY MODE",
         "ADV TOUCH CONTROLS",
         "4:3 WALLPAPER",
+        "VOICE CONTINUE",
+        "WEAPON DEV CHART",
         "CLOSE MENU"
     };
-    std::string vals[4] = {
+    std::string vals[6] = {
         cfg.adv_display_mode == AdvDisplayMode::WIDE_16_9 ? "< 16:9 WIDE >" : "< 4:3 FIT >",
         cfg.touch_enabled ? "< ON >" : "< OFF >",
         cfg.wallpaper_enabled ? "< ON >" : "< OFF >",
+        cfg.voice_continue ? "< ON >" : "< OFF >",
+        "[ OPEN ]",
         ""
     };
 
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 6; ++i) {
         int ry = 54 + i * 36;
         bool sel = (disp.overlay.cursor == i);
         if (sel) {
@@ -171,6 +179,51 @@ void OverlayUiCanvas::render_menu(const DisplayConfig& disp, const AppConfig& cf
     draw_text(buf, kMenuW, kMenuH, 14, kMenuH - 18, "L+R+SEL:MENU  SEL HOLD/2-FINGER:ADV MODE", kMuted, 1);
 }
 
+void OverlayUiCanvas::render_confirm(const OverlayMenuState& ov, std::vector<uint32_t>& out_rgba) {
+    out_rgba.assign(static_cast<size_t>(kConfirmW) * static_cast<size_t>(kConfirmH), rgba_u32(8, 16, 28, 236));
+    uint32_t* buf = out_rgba.data();
+
+    const uint32_t kCyan     = rgba_u32(64, 216, 255, 255);
+    const uint32_t kCyanDim  = rgba_u32(32, 110, 150, 220);
+    const uint32_t kSelBg    = rgba_u32(24, 96, 148, 245);
+    const uint32_t kUnselBg  = rgba_u32(14, 30, 50, 225);
+    const uint32_t kWhite    = rgba_u32(240, 248, 255, 255);
+    const uint32_t kMuted    = rgba_u32(150, 185, 210, 255);
+    const uint32_t kAccent   = rgba_u32(120, 255, 210, 255);
+
+    draw_border(buf, kConfirmW, kConfirmH, 0, 0, kConfirmW, kConfirmH, 2, kCyan);
+    fill_rect(buf, kConfirmW, kConfirmH, 2, 2, kConfirmW - 2, 32, rgba_u32(14, 38, 64, 240));
+    fill_rect(buf, kConfirmW, kConfirmH, 2, 32, kConfirmW - 2, 34, kCyanDim);
+
+    const char* title = ov.confirm_title.empty() ? "BACKLOG JUMP" : ov.confirm_title.c_str();
+    const char* msg   = ov.confirm_msg.empty()   ? "JUMP TO THIS SCENE?" : ov.confirm_msg.c_str();
+    draw_text(buf, kConfirmW, kConfirmH, 16, 10, title, kCyan, 2);
+
+    // Center the prompt message
+    int msg_w = static_cast<int>(std::strlen(msg)) * 12;
+    int msg_x = std::max(16, (kConfirmW - msg_w) / 2);
+    draw_text(buf, kConfirmW, kConfirmH, msg_x, 52, msg, kWhite, 2);
+
+    // Two buttons side-by-side: [ OK ] and [ CANCEL ]
+    const int btn_y0 = 86;
+    const int btn_y1 = 118;
+    const bool ok_sel = (ov.confirm_cursor == 0);
+    const bool cn_sel = (ov.confirm_cursor != 0);
+
+    // OK button
+    fill_rect(buf, kConfirmW, kConfirmH, 44, btn_y0, 192, btn_y1, ok_sel ? kSelBg : kUnselBg);
+    draw_border(buf, kConfirmW, kConfirmH, 44, btn_y0, 192, btn_y1, ok_sel ? 2 : 1, ok_sel ? kCyan : kCyanDim);
+    draw_text(buf, kConfirmW, kConfirmH, 76, btn_y0 + 9, ok_sel ? "> OK" : "  OK", ok_sel ? kAccent : kMuted, 2);
+
+    // CANCEL button
+    fill_rect(buf, kConfirmW, kConfirmH, 228, btn_y0, 376, btn_y1, cn_sel ? kSelBg : kUnselBg);
+    draw_border(buf, kConfirmW, kConfirmH, 228, btn_y0, 376, btn_y1, cn_sel ? 2 : 1, cn_sel ? kCyan : kCyanDim);
+    draw_text(buf, kConfirmW, kConfirmH, 244, btn_y0 + 9, cn_sel ? "> CANCEL" : "  CANCEL", cn_sel ? kAccent : kMuted, 2);
+
+    fill_rect(buf, kConfirmW, kConfirmH, 2, kConfirmH - 24, kConfirmW - 2, kConfirmH - 2, rgba_u32(10, 24, 42, 235));
+    draw_text(buf, kConfirmW, kConfirmH, 44, kConfirmH - 16, "DPAD:SELECT   O:CONFIRM   X:CANCEL", kMuted, 1);
+}
+
 void OverlayUiCanvas::render_toast(const std::string& text, std::vector<uint32_t>& out_rgba) {
     out_rgba.assign(static_cast<size_t>(kToastW) * static_cast<size_t>(kToastH), rgba_u32(8, 18, 32, 215));
     uint32_t* buf = out_rgba.data();
@@ -178,6 +231,461 @@ void OverlayUiCanvas::render_toast(const std::string& text, std::vector<uint32_t
     const uint32_t kWhite = rgba_u32(240, 250, 255, 255);
     draw_border(buf, kToastW, kToastH, 0, 0, kToastW, kToastH, 2, kCyan);
     draw_text(buf, kToastW, kToastH, 12, 11, text.c_str(), kWhite, 1);
+}
+
+namespace {
+
+void fill_rect_clipped(uint32_t* buf, int bw, int bh,
+                       int x0, int y0, int x1, int y1,
+                       int cx0, int cy0, int cx1, int cy1, uint32_t col) {
+    x0 = std::max(x0, std::max(0, cx0));
+    x1 = std::min(x1, std::min(bw, cx1));
+    y0 = std::max(y0, std::max(0, cy0));
+    y1 = std::min(y1, std::min(bh, cy1));
+    if (x0 >= x1 || y0 >= y1) return;
+    for (int y = y0; y < y1; ++y) {
+        uint32_t* row = buf + static_cast<size_t>(y) * static_cast<size_t>(bw);
+        for (int x = x0; x < x1; ++x) row[x] = col;
+    }
+}
+
+void draw_border_clipped(uint32_t* buf, int bw, int bh,
+                         int x0, int y0, int x1, int y1, int thick,
+                         int cx0, int cy0, int cx1, int cy1, uint32_t col) {
+    fill_rect_clipped(buf, bw, bh, x0, y0, x1, y0 + thick, cx0, cy0, cx1, cy1, col);
+    fill_rect_clipped(buf, bw, bh, x0, y1 - thick, x1, y1, cx0, cy0, cx1, cy1, col);
+    fill_rect_clipped(buf, bw, bh, x0, y0, x0 + thick, y1, cx0, cy0, cx1, cy1, col);
+    fill_rect_clipped(buf, bw, bh, x1 - thick, y0, x1, y1, cx0, cy0, cx1, cy1, col);
+}
+
+void draw_hline_clipped(uint32_t* buf, int bw, int bh,
+                        int x0, int x1, int y, int thick,
+                        int cx0, int cy0, int cx1, int cy1, uint32_t col) {
+    if (x0 > x1) std::swap(x0, x1);
+    fill_rect_clipped(buf, bw, bh, x0, y - thick / 2, x1 + 1, y - thick / 2 + thick, cx0, cy0, cx1, cy1, col);
+}
+
+void draw_vline_clipped(uint32_t* buf, int bw, int bh,
+                        int x, int y0, int y1, int thick,
+                        int cx0, int cy0, int cx1, int cy1, uint32_t col) {
+    if (y0 > y1) std::swap(y0, y1);
+    fill_rect_clipped(buf, bw, bh, x - thick / 2, y0, x - thick / 2 + thick, y1 + 1, cx0, cy0, cx1, cy1, col);
+}
+
+// Draw orthogonal connector from parent right edge (sx, sy) to child left edge (dx, dy) with arrowhead.
+void draw_edge_ortho(uint32_t* buf, int bw, int bh,
+                     int sx, int sy, int dx, int dy, int lane_offset, int thick,
+                     int cx0, int cy0, int cx1, int cy1, uint32_t col) {
+    int mid_x = sx + (dx - sx) / 2 + lane_offset;
+    if (dx <= sx + 8) {
+        // Fallback when parent is in same or later column: route cleanly around
+        mid_x = sx + 14 + lane_offset;
+    }
+    draw_hline_clipped(buf, bw, bh, sx, mid_x, sy, thick, cx0, cy0, cx1, cy1, col);
+    draw_vline_clipped(buf, bw, bh, mid_x, sy, dy, thick, cx0, cy0, cx1, cy1, col);
+    draw_hline_clipped(buf, bw, bh, mid_x, dx - 3, dy, thick, cx0, cy0, cx1, cy1, col);
+
+    // Arrowhead pointing right at (dx, dy)
+    for (int k = 0; k < 4; ++k) {
+        fill_rect_clipped(buf, bw, bh, dx - 1 - k, dy - k, dx - k, dy + k + 1, cx0, cy0, cx1, cy1, col);
+    }
+}
+
+} // namespace
+
+void OverlayUiCanvas::render_weapon_chart(const OverlayMenuState& ov, const WeaponChartData& data,
+                                          const GotfSmallFont& font, std::vector<uint32_t>& out_rgba) {
+    out_rgba.assign(static_cast<size_t>(kChartW) * static_cast<size_t>(kChartH), rgba_u32(7, 14, 26, 240));
+    uint32_t* buf = out_rgba.data();
+
+    const uint32_t kCyan       = rgba_u32(64, 216, 255, 255);
+    const uint32_t kCyanDim    = rgba_u32(32, 110, 150, 230);
+    const uint32_t kWhite      = rgba_u32(242, 248, 255, 255);
+    const uint32_t kMuted      = rgba_u32(150, 185, 210, 255);
+    const uint32_t kGreen      = rgba_u32(92, 240, 152, 255);
+    const uint32_t kGreenBg    = rgba_u32(16, 56, 40, 235);
+    const uint32_t kGreenDim   = rgba_u32(42, 140, 88, 220);
+    const uint32_t kGold       = rgba_u32(255, 214, 72, 255);
+    const uint32_t kGoldBg     = rgba_u32(66, 50, 14, 235);
+    const uint32_t kAvailBg    = rgba_u32(18, 66, 98, 240);
+    const uint32_t kOrange     = rgba_u32(255, 162, 64, 255);
+    const uint32_t kLockBg     = rgba_u32(16, 24, 38, 230);
+    const uint32_t kLockBdr    = rgba_u32(68, 92, 118, 220);
+    const uint32_t kExtBg      = rgba_u32(22, 24, 42, 225);
+    const uint32_t kEdgeDim    = rgba_u32(58, 90, 118, 210);
+    const uint32_t kEdgeMetDim = rgba_u32(48, 128, 86, 220);
+    const uint32_t kSelOuter   = rgba_u32(255, 255, 255, 255);
+
+    const auto tab = static_cast<WeaponChartTab>(std::clamp(ov.chart_tab, 0, 2));
+    const auto& lay = data.layout(tab);
+    const int sel_id = data.clamp_selection(tab, ov.chart_selected_id);
+    const auto& snap = ov.chart_snapshot;
+
+    // Outer border & header bar
+    draw_border(buf, kChartW, kChartH, 0, 0, kChartW, kChartH, 2, kCyan);
+    fill_rect(buf, kChartW, kChartH, 2, 2, kChartW - 2, 36, rgba_u32(12, 34, 58, 245));
+    fill_rect(buf, kChartW, kChartH, 2, 36, kChartW - 2, 38, kCyanDim);
+
+    font.draw_ui_utf8(buf, kChartW, kChartH, 14, 11, "兵装開発チャート", kCyan);
+
+    // Tabs: [全体] [近接] [射撃]
+    const char* tab_names[3] = { "全体", "近接", "射撃" };
+    for (int t = 0; t < 3; ++t) {
+        int tx0 = 230 + t * 88;
+        int tx1 = tx0 + 78;
+        bool active = (t == static_cast<int>(tab));
+        fill_rect(buf, kChartW, kChartH, tx0, 7, tx1, 31,
+                  active ? rgba_u32(24, 96, 148, 250) : rgba_u32(10, 24, 40, 220));
+        draw_border(buf, kChartW, kChartH, tx0, 7, tx1, 31, active ? 2 : 1, active ? kCyan : kCyanDim);
+        int tw = font.measure_ui_utf8(tab_names[t]);
+        font.draw_ui_utf8(buf, kChartW, kChartH, tx0 + std::max(4, (78 - tw) / 2), 11,
+                          tab_names[t], active ? kWhite : kMuted);
+    }
+
+    // Progress summary on top-right
+    char prog_buf[96];
+    std::snprintf(prog_buf, sizeof(prog_buf), "所持 %d/%d  開発可能 %d",
+                  snap.owned_count, kWeaponChartCount, snap.available_count);
+    int pw = font.measure_ui_utf8(prog_buf);
+    font.draw_ui_utf8(buf, kChartW, kChartH, kChartW - pw - 16, 11, prog_buf, kWhite);
+
+    // Tree viewport bounds
+    const int kViewX0 = 4;
+    const int kViewY0 = 40;
+    const int kViewX1 = kChartW - 10;
+    const int kViewY1 = 384;
+    const int kViewW  = kViewX1 - kViewX0;
+    const int kViewH  = kViewY1 - kViewY0;
+
+    // Subtle background grid inside tree viewport
+    fill_rect(buf, kChartW, kChartH, kViewX0, kViewY0, kViewX1, kViewY1, rgba_u32(6, 12, 22, 235));
+
+    // Camera centering on selected node
+    int cam_x = 0;
+    int cam_y = 0;
+    const WeaponChartNodeLayout* sel_node = lay.find_node(sel_id);
+    if (sel_node) {
+        const int target_cx = sel_node->x + WeaponChartData::kNodeW / 2;
+        const int target_cy = sel_node->y + WeaponChartData::kNodeH / 2;
+        cam_x = target_cx - kViewW / 2;
+        cam_y = target_cy - kViewH / 2;
+    }
+    const int max_cam_x = std::max(0, lay.content_w - kViewW);
+    const int max_cam_y = std::max(0, lay.content_h - kViewH);
+    cam_x = std::clamp(cam_x, 0, max_cam_x);
+    cam_y = std::clamp(cam_y, 0, max_cam_y);
+    if (lay.content_w < kViewW) cam_x = -(kViewW - lay.content_w) / 2;
+    if (lay.content_h < kViewH) cam_y = -(kViewH - lay.content_h) / 2;
+
+    // Build quick lookup from weapon_id -> node pointer in current tab
+    const WeaponChartNodeLayout* node_by_id[kWeaponChartCount];
+    std::memset(node_by_id, 0, sizeof(node_by_id));
+    for (const auto& n : lay.nodes) {
+        if (n.weapon_id >= 0 && n.weapon_id < kWeaponChartCount) {
+            node_by_id[n.weapon_id] = &n;
+        }
+    }
+
+    // Pass 1: draw non-highlighted edges (parent -> child)
+    for (const auto& child_node : lay.nodes) {
+        const auto& cw = data.weapon(child_node.weapon_id);
+        for (int k = 0; k < cw.num_prereqs; ++k) {
+            const int pid = cw.prereqs[k].prereq_id;
+            if (pid < 0 || pid >= kWeaponChartCount || !node_by_id[pid]) continue;
+            if (child_node.weapon_id == sel_id || pid == sel_id) continue; // drawn in pass 2
+
+            const auto* pnode = node_by_id[pid];
+            const int sx = kViewX0 + (pnode->x + WeaponChartData::kNodeW) - cam_x;
+            const int sy = kViewY0 + (pnode->y + WeaponChartData::kNodeH / 2) - cam_y;
+            const int dx = kViewX0 + child_node.x - cam_x;
+            const int dy = kViewY0 + (child_node.y + WeaponChartData::kNodeH / 2) - cam_y;
+
+            const bool met = (snap.status[static_cast<size_t>(pid)].state == WeaponDevState::Owned) &&
+                             (WeaponChartData::remaining_uses(cw.prereqs[k], snap) == 0);
+            const int lane = (k - 1) * 5;
+            draw_edge_ortho(buf, kChartW, kChartH, sx, sy, dx, dy, lane, 1,
+                            kViewX0, kViewY0, kViewX1, kViewY1, met ? kEdgeMetDim : kEdgeDim);
+        }
+    }
+
+    // Pass 2: draw highlighted edges connected to the selected node (2px thick)
+    for (const auto& child_node : lay.nodes) {
+        const auto& cw = data.weapon(child_node.weapon_id);
+        for (int k = 0; k < cw.num_prereqs; ++k) {
+            const int pid = cw.prereqs[k].prereq_id;
+            if (pid < 0 || pid >= kWeaponChartCount || !node_by_id[pid]) continue;
+            const bool is_in_edge  = (child_node.weapon_id == sel_id);
+            const bool is_out_edge = (pid == sel_id);
+            if (!is_in_edge && !is_out_edge) continue;
+
+            const auto* pnode = node_by_id[pid];
+            const int sx = kViewX0 + (pnode->x + WeaponChartData::kNodeW) - cam_x;
+            const int sy = kViewY0 + (pnode->y + WeaponChartData::kNodeH / 2) - cam_y;
+            const int dx = kViewX0 + child_node.x - cam_x;
+            const int dy = kViewY0 + (child_node.y + WeaponChartData::kNodeH / 2) - cam_y;
+
+            const bool met = (snap.status[static_cast<size_t>(pid)].state == WeaponDevState::Owned) &&
+                             (WeaponChartData::remaining_uses(cw.prereqs[k], snap) == 0);
+            uint32_t ecol = kCyan;
+            if (is_in_edge) {
+                ecol = met ? kGreen : kOrange;
+            }
+            const int lane = (k - 1) * 6;
+            draw_edge_ortho(buf, kChartW, kChartH, sx, sy, dx, dy, lane, 2,
+                            kViewX0, kViewY0, kViewX1, kViewY1, ecol);
+        }
+    }
+
+    // Pass 3: draw visible weapon nodes
+    const auto& sel_w = data.weapon(sel_id);
+    for (const auto& n : lay.nodes) {
+        const int nx0 = kViewX0 + n.x - cam_x;
+        const int ny0 = kViewY0 + n.y - cam_y;
+        const int nx1 = nx0 + WeaponChartData::kNodeW;
+        const int ny1 = ny0 + WeaponChartData::kNodeH;
+        if (nx1 <= kViewX0 || nx0 >= kViewX1 || ny1 <= kViewY0 || ny0 >= kViewY1) continue;
+
+        const auto& w  = data.weapon(n.weapon_id);
+        const auto& st = snap.status[static_cast<size_t>(n.weapon_id)];
+        const bool is_sel = (n.weapon_id == sel_id);
+
+        bool is_related = false;
+        for (int k = 0; k < sel_w.num_prereqs; ++k) {
+            if (sel_w.prereqs[k].prereq_id == n.weapon_id) is_related = true;
+        }
+        for (int cid : sel_w.children) {
+            if (cid == n.weapon_id) is_related = true;
+        }
+
+        uint32_t bg  = kLockBg;
+        uint32_t bdr = kLockBdr;
+        uint32_t txt = kMuted;
+        if (st.state == WeaponDevState::Owned) {
+            bg  = kGreenBg;
+            bdr = kGreenDim;
+            txt = kWhite;
+        } else if (st.state == WeaponDevState::Developing) {
+            bg  = kGoldBg;
+            bdr = kGold;
+            txt = kWhite;
+        } else if (st.state == WeaponDevState::Available) {
+            bg  = kAvailBg;
+            bdr = kCyan;
+            txt = kWhite;
+        } else if (n.is_external_prereq) {
+            bg  = kExtBg;
+            bdr = kLockBdr;
+            txt = kMuted;
+        }
+        if (is_related && !is_sel) {
+            bdr = (st.state == WeaponDevState::Owned) ? kGreen : kOrange;
+            txt = kWhite;
+        }
+
+        fill_rect_clipped(buf, kChartW, kChartH, nx0, ny0, nx1, ny1, kViewX0, kViewY0, kViewX1, kViewY1, bg);
+        draw_border_clipped(buf, kChartW, kChartH, nx0, ny0, nx1, ny1, is_sel ? 2 : 1,
+                            kViewX0, kViewY0, kViewX1, kViewY1, is_sel ? kSelOuter : bdr);
+        if (is_sel) {
+            draw_border_clipped(buf, kChartW, kChartH, nx0 - 2, ny0 - 2, nx1 + 2, ny1 + 2, 1,
+                                kViewX0, kViewY0, kViewX1, kViewY1, kCyan);
+        }
+
+        // Only draw text when the node text lines sit within the viewport vertically
+        if (ny0 + 4 >= kViewY0 && ny0 + 19 <= kViewY1) {
+            int tx = nx0 + 6;
+            const int clip_r = std::min(nx1 - 4, kViewX1);
+            if (n.is_external_prereq) {
+                const char* tag = w.is_shot ? "[射]" : "[近]";
+                font.draw_ui_utf8(buf, kChartW, kChartH, tx, ny0 + 4, tag, kMuted, clip_r);
+                tx += font.measure_ui_utf8(tag) + 2;
+            }
+            font.draw_sjis(buf, kChartW, kChartH, tx, ny0 + 4, w.name_sjis.c_str(),
+                           is_sel ? kSelOuter : txt, clip_r);
+        }
+
+        // Second line: status / level / remaining uses
+        if (ny0 + 23 >= kViewY0 && ny0 + 38 <= kViewY1) {
+            const int clip_r = std::min(nx1 - 4, kViewX1);
+            char sub[64];
+            uint32_t sub_col = kMuted;
+            if (st.state == WeaponDevState::Owned) {
+                std::snprintf(sub, sizeof(sub), "Lv%d  使用:%d回", static_cast<int>(st.level) + 1, st.usage_count);
+                sub_col = kGreen;
+            } else if (st.state == WeaponDevState::Developing) {
+                std::snprintf(sub, sizeof(sub), "開発中");
+                sub_col = kGold;
+            } else if (st.state == WeaponDevState::Available) {
+                std::snprintf(sub, sizeof(sub), "開発可能!");
+                sub_col = kCyan;
+            } else if (w.num_prereqs == 0) {
+                std::snprintf(sub, sizeof(sub), "初期装備");
+                sub_col = kMuted;
+            } else {
+                // Find the bottleneck prerequisite (largest remaining uses)
+                int max_rem = 0;
+                int unmet_cnt = 0;
+                for (int k = 0; k < w.num_prereqs; ++k) {
+                    const int pid = w.prereqs[k].prereq_id;
+                    const int rem = WeaponChartData::remaining_uses(w.prereqs[k], snap);
+                    const bool p_owned = (pid >= 0 && snap.status[static_cast<size_t>(pid)].state == WeaponDevState::Owned);
+                    if (rem > 0 || !p_owned) {
+                        ++unmet_cnt;
+                        if (rem > max_rem) max_rem = rem;
+                    }
+                }
+                if (unmet_cnt == 0) {
+                    std::snprintf(sub, sizeof(sub), "開発可能");
+                    sub_col = kCyan;
+                } else if (max_rem > 0 && unmet_cnt > 1) {
+                    std::snprintf(sub, sizeof(sub), "あと%d回 他%d", max_rem, unmet_cnt - 1);
+                    sub_col = kOrange;
+                } else if (max_rem > 0) {
+                    std::snprintf(sub, sizeof(sub), "あと%d回", max_rem);
+                    sub_col = kOrange;
+                } else {
+                    std::snprintf(sub, sizeof(sub), "開発元未所持");
+                    sub_col = kOrange;
+                }
+            }
+            font.draw_ui_utf8(buf, kChartW, kChartH, nx0 + 6, ny0 + 23, sub, sub_col, clip_r);
+        }
+    }
+
+    // Scrollbar indicators (right & bottom)
+    if (max_cam_y > 0) {
+        const int track_h = kViewH - 8;
+        const int thumb_h = std::max(24, track_h * kViewH / std::max(1, lay.content_h));
+        const int thumb_y = kViewY0 + 4 + (track_h - thumb_h) * cam_y / max_cam_y;
+        fill_rect(buf, kChartW, kChartH, kChartW - 8, kViewY0 + 4, kChartW - 4, kViewY1 - 4, rgba_u32(18, 36, 56, 200));
+        fill_rect(buf, kChartW, kChartH, kChartW - 8, thumb_y, kChartW - 4, thumb_y + thumb_h, kCyan);
+    }
+    if (max_cam_x > 0) {
+        const int track_w = kViewW - 8;
+        const int thumb_w = std::max(36, track_w * kViewW / std::max(1, lay.content_w));
+        const int thumb_x = kViewX0 + 4 + (track_w - thumb_w) * cam_x / max_cam_x;
+        fill_rect(buf, kChartW, kChartH, kViewX0 + 4, kViewY1 - 4, kViewX1 - 4, kViewY1, rgba_u32(18, 36, 56, 200));
+        fill_rect(buf, kChartW, kChartH, thumb_x, kViewY1 - 4, thumb_x + thumb_w, kViewY1, kCyan);
+    }
+
+    // Bottom detail panel (y = 386..480)
+    fill_rect(buf, kChartW, kChartH, 2, 385, kChartW - 2, 387, kCyanDim);
+    fill_rect(buf, kChartW, kChartH, 2, 387, kChartW - 2, 480, rgba_u32(10, 24, 42, 245));
+
+    // Left block: selected weapon summary (x = 12..294)
+    {
+        const auto& st = snap.status[static_cast<size_t>(sel_id)];
+        const char* cat = sel_w.is_shot ? "[射撃]" : "[近接]";
+        font.draw_ui_utf8(buf, kChartW, kChartH, 12, 394, cat, sel_w.is_shot ? kCyan : kOrange);
+        font.draw_sjis(buf, kChartW, kChartH, 66, 394, sel_w.name_sjis.c_str(), kWhite, 294);
+
+        char st_line[64];
+        uint32_t st_col = kMuted;
+        if (st.state == WeaponDevState::Owned) {
+            std::snprintf(st_line, sizeof(st_line), "所持済 Lv%d", static_cast<int>(st.level) + 1);
+            st_col = kGreen;
+        } else if (st.state == WeaponDevState::Developing) {
+            std::snprintf(st_line, sizeof(st_line), "開発中");
+            st_col = kGold;
+        } else if (st.state == WeaponDevState::Available) {
+            std::snprintf(st_line, sizeof(st_line), "開発可能");
+            st_col = kCyan;
+        } else {
+            std::snprintf(st_line, sizeof(st_line), "未解放");
+            st_col = kOrange;
+        }
+        font.draw_ui_utf8(buf, kChartW, kChartH, 14, 418, st_line, st_col);
+
+        char use_line[64];
+        std::snprintf(use_line, sizeof(use_line), "現在使用回数: %d回", st.usage_count);
+        font.draw_ui_utf8(buf, kChartW, kChartH, 14, 442, use_line, kWhite);
+    }
+
+    // Vertical divider 1
+    fill_rect(buf, kChartW, kChartH, 298, 392, 300, 474, kCyanDim);
+
+    // Center block: prerequisites with exact remaining counts (x = 308..668)
+    {
+        font.draw_ui_utf8(buf, kChartW, kChartH, 308, 392, "開発元 (必要回数)", kCyan);
+        if (sel_w.num_prereqs == 0) {
+            font.draw_ui_utf8(buf, kChartW, kChartH, 314, 416, "初期装備 (開発元なし)", kMuted);
+        } else {
+            for (int k = 0; k < sel_w.num_prereqs; ++k) {
+                const int ry = 414 + k * 21;
+                const int pid = sel_w.prereqs[k].prereq_id;
+                const int req = sel_w.prereqs[k].req_count;
+                const auto& pw = data.weapon(pid);
+                const auto& pst = snap.status[static_cast<size_t>(pid)];
+                const int rem = WeaponChartData::remaining_uses(sel_w.prereqs[k], snap);
+                const bool p_owned = (pst.state == WeaponDevState::Owned);
+                const bool met = p_owned && (rem == 0);
+
+                font.draw_sjis(buf, kChartW, kChartH, 312, ry, pw.name_sjis.c_str(), kWhite, 480);
+
+                char cnt_buf[64];
+                if (met) {
+                    std::snprintf(cnt_buf, sizeof(cnt_buf), "%d/%d回 達成", pst.usage_count, req);
+                } else if (!p_owned) {
+                    std::snprintf(cnt_buf, sizeof(cnt_buf), "%d/%d回 あと%d回(未)", pst.usage_count, req, rem);
+                } else {
+                    std::snprintf(cnt_buf, sizeof(cnt_buf), "%d/%d回 あと%d回", pst.usage_count, req, rem);
+                }
+                font.draw_ui_utf8(buf, kChartW, kChartH, 484, ry, cnt_buf, met ? kGreen : kOrange, 668);
+            }
+        }
+    }
+
+    // Vertical divider 2
+    fill_rect(buf, kChartW, kChartH, 672, 392, 674, 474, kCyanDim);
+
+    // Right block: outgoing developments (children) (x = 682..910)
+    {
+        font.draw_ui_utf8(buf, kChartW, kChartH, 682, 392, "開発先", kCyan);
+        if (sel_w.children.empty()) {
+            font.draw_ui_utf8(buf, kChartW, kChartH, 688, 416, "なし", kMuted);
+        } else {
+            const int show_n = std::min<int>(3, static_cast<int>(sel_w.children.size()));
+            for (int i = 0; i < show_n; ++i) {
+                const int ry = 414 + i * 21;
+                const int cid = sel_w.children[static_cast<size_t>(i)];
+                const auto& cw = data.weapon(cid);
+                const auto& cst = snap.status[static_cast<size_t>(cid)];
+
+                int req_for_this = 0;
+                for (int k = 0; k < cw.num_prereqs; ++k) {
+                    if (cw.prereqs[k].prereq_id == sel_id) {
+                        req_for_this = cw.prereqs[k].req_count;
+                        break;
+                    }
+                }
+                const int rem = std::max(0, req_for_this - snap.status[static_cast<size_t>(sel_id)].usage_count);
+
+                font.draw_sjis(buf, kChartW, kChartH, 686, ry, cw.name_sjis.c_str(),
+                               cst.state == WeaponDevState::Owned ? kGreen : kWhite, 834);
+
+                char rbuf[32];
+                if (cst.state == WeaponDevState::Owned) {
+                    std::snprintf(rbuf, sizeof(rbuf), "済");
+                } else if (rem == 0) {
+                    std::snprintf(rbuf, sizeof(rbuf), "達成");
+                } else {
+                    std::snprintf(rbuf, sizeof(rbuf), "あと%d回", rem);
+                }
+                font.draw_ui_utf8(buf, kChartW, kChartH, 838, ry, rbuf,
+                                  (cst.state == WeaponDevState::Owned || rem == 0) ? kGreen : kCyan, 910);
+            }
+            if (sel_w.children.size() > 3) {
+                char more[24];
+                std::snprintf(more, sizeof(more), "他%d", static_cast<int>(sel_w.children.size() - 3));
+                font.draw_ui_utf8(buf, kChartW, kChartH, 742, 392, more, kMuted);
+            }
+        }
+    }
+
+    // Footer bar (y = 481..502)
+    fill_rect(buf, kChartW, kChartH, 2, 480, kChartW - 2, 482, kCyanDim);
+    fill_rect(buf, kChartW, kChartH, 2, 482, kChartW - 2, kChartH - 2, rgba_u32(8, 18, 32, 245));
+    font.draw_ui_utf8(buf, kChartW, kChartH, 16, 484,
+                      "十字キー:移動   L1/R1:切替   ×:戻る   L1+R1+SELECT:全閉", kMuted);
 }
 
 } // namespace bfe

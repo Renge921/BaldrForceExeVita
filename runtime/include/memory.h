@@ -127,6 +127,7 @@ public:
     void     sdr(uint32_t addr, uint64_t reg_val);
 
     uint8_t* main_ram() { return ram_ptr_; }
+    const uint8_t* main_ram() const { return ram_ptr_; }
     uint8_t* scratchpad() { return scratchpad_.data(); }
 
     void attach_graphics(GsState* gs, Vif1Vu1* vif) { gs_ = gs; vif_ = vif; }

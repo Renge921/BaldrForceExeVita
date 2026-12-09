@@ -6,12 +6,15 @@
 #include "mc_hle.h"
 #include "input.h"
 #include "app_config.h"
+#include "adv_rewind.h"
 #include "touch_controller.h"
 #include "gs_state.h"
 #include "vif1_vu1.h"
 #include "renderer.h"
 #include "display_transform.h"
 #include "overlay_ui.h"
+#include "gotf_font.h"
+#include "weapon_chart.h"
 #include "hle.h"
 #include "pss_player.h"
 #include "../runtime/video/mpeg2_decoder.h"
@@ -1220,6 +1223,7 @@ void test_app_config_and_ui_controller() {
         cfg.touch_enabled = false;
         cfg.battle_widescreen = true;
         cfg.wallpaper_enabled = false;
+        cfg.voice_continue = true;
         cfg.wallpaper_path = "ux0:/data/baldrforce/wallpaper.png";
         EXPECT_EQ(cfg.save(cfg_path), true);
 
@@ -1229,6 +1233,7 @@ void test_app_config_and_ui_controller() {
         EXPECT_EQ(loaded.touch_enabled, false);
         EXPECT_EQ(loaded.battle_widescreen, true);
         EXPECT_EQ(loaded.wallpaper_enabled, false);
+        EXPECT_EQ(loaded.voice_continue, true);
         EXPECT_EQ(loaded.wallpaper_path == "ux0:/data/baldrforce/wallpaper.png", true);
     }
 
@@ -1247,9 +1252,37 @@ void test_app_config_and_ui_controller() {
     EXPECT_EQ(ui.process_pad_input(0), 0u);
     EXPECT_EQ(ui.process_pad_input(bfe::PS2_BTN_CIRCLE), 0u);
     EXPECT_EQ(ui.config().adv_display_mode == bfe::AdvDisplayMode::WIDE_16_9, true);
-    // Close menu with CROSS
+    EXPECT_EQ(ui.config().voice_continue, false);
+    // Navigate down 3 items to item 3 (VOICE CONTINUE) and toggle ON with CIRCLE
+    for (int step = 0; step < 3; ++step) {
+        EXPECT_EQ(ui.process_pad_input(0), 0u);
+        EXPECT_EQ(ui.process_pad_input(bfe::PS2_BTN_DOWN), 0u);
+    }
+    EXPECT_EQ(ui.display_config().overlay.cursor, 3);
+    EXPECT_EQ(ui.process_pad_input(0), 0u);
+    EXPECT_EQ(ui.process_pad_input(bfe::PS2_BTN_CIRCLE), 0u);
+    EXPECT_EQ(ui.config().voice_continue, true);
+    // Navigate down to item 4 (WEAPON DEV CHART), open with CIRCLE, switch tab, close with CROSS
+    EXPECT_EQ(ui.process_pad_input(0), 0u);
+    EXPECT_EQ(ui.process_pad_input(bfe::PS2_BTN_DOWN), 0u);
+    EXPECT_EQ(ui.display_config().overlay.cursor, 4);
+    EXPECT_EQ(ui.process_pad_input(0), 0u);
+    EXPECT_EQ(ui.process_pad_input(bfe::PS2_BTN_CIRCLE), 0u);
+    EXPECT_EQ(ui.is_chart_open(), true);
+    EXPECT_EQ(ui.display_config().overlay.chart_tab, 0);
+    EXPECT_EQ(ui.process_pad_input(0), 0u);
+    EXPECT_EQ(ui.process_pad_input(bfe::PS2_BTN_R1), 0u);
+    EXPECT_EQ(ui.display_config().overlay.chart_tab, 1);
     EXPECT_EQ(ui.process_pad_input(0), 0u);
     EXPECT_EQ(ui.process_pad_input(bfe::PS2_BTN_CROSS), 0u);
+    EXPECT_EQ(ui.is_chart_open(), false);
+    EXPECT_EQ(ui.is_menu_open(), true);
+    // Navigate down to item 5 (CLOSE MENU) and close with CIRCLE
+    EXPECT_EQ(ui.process_pad_input(0), 0u);
+    EXPECT_EQ(ui.process_pad_input(bfe::PS2_BTN_DOWN), 0u);
+    EXPECT_EQ(ui.display_config().overlay.cursor, 5);
+    EXPECT_EQ(ui.process_pad_input(0), 0u);
+    EXPECT_EQ(ui.process_pad_input(bfe::PS2_BTN_CIRCLE), 0u);
     EXPECT_EQ(ui.is_menu_open(), false);
     EXPECT_EQ(ui.process_pad_input(0), 0u);
 
@@ -1784,6 +1817,603 @@ void test_battle_open_combat_centering() {
     bfe::register_hle_hook(0x001a0f28u, nullptr, "battle_open_combat_sprite");
 }
 
+void test_adv_rewind_and_backlog_jump() {
+    // 1. AdvRewindManager ring buffer & bounds (max 100)
+    bfe::AdvRewindManager mgr(4); // small bound for wrap test
+    EXPECT_EQ(mgr.count(), 0u);
+    EXPECT_EQ(mgr.can_rewind(), false);
+    EXPECT_EQ(mgr.can_jump_to_backlog_index(0), false);
+
+    auto make_snap = [](uint8_t tag, uint32_t vid, const char* txt) {
+        bfe::AdvSnapshot s{};
+        s.main_data.assign(bfe::adv_addr::kMainDataSize, tag);
+        s.var_data.assign(bfe::adv_addr::kVarDataSize, static_cast<uint8_t>(tag + 10));
+        s.bat_data.assign(bfe::adv_addr::kBatDataSize, static_cast<uint8_t>(tag + 20));
+        s.backlog_voice_id = vid;
+        s.backlog_text = txt;
+        return s;
+    };
+
+    mgr.push_snapshot_for_test(make_snap(1, 101, "LINE1"));
+    EXPECT_EQ(mgr.count(), 1u);
+    EXPECT_EQ(mgr.can_rewind(), false);
+    EXPECT_EQ(mgr.can_jump_to_backlog_index(0), true);
+    EXPECT_EQ(mgr.can_jump_to_backlog_index(1), false);
+
+    mgr.push_snapshot_for_test(make_snap(2, 102, "LINE2"));
+    mgr.push_snapshot_for_test(make_snap(3, 103, "LINE3"));
+    mgr.push_snapshot_for_test(make_snap(4, 104, "LINE4"));
+    mgr.push_snapshot_for_test(make_snap(5, 105, "LINE5")); // drops LINE1
+    EXPECT_EQ(mgr.count(), 4u);
+    EXPECT_EQ(mgr.at(0).backlog_text == "LINE2", true);
+    EXPECT_EQ(mgr.at(3).backlog_text == "LINE5", true);
+    EXPECT_EQ(mgr.can_rewind(), true);
+    EXPECT_EQ(mgr.can_jump_to_backlog_index(3), true);
+    EXPECT_EQ(mgr.can_jump_to_backlog_index(4), false);
+
+    // 2. Backlog selected index & choice detection from guest EE RAM
+    bfe::EeMemory mem;
+    constexpr uint32_t kMenuObj = 0x00300000u;
+    constexpr uint32_t kBlogObj = 0x00310000u;
+    constexpr uint32_t kItemObj = 0x00312000u;
+    mem.write32(bfe::adv_addr::kMenuObjPtr, kMenuObj);
+    mem.write16(kMenuObj + 34u, 7u); // backlog open
+    mem.write32(bfe::adv_addr::kBacklogUiPtr, kBlogObj);
+    mem.write16(kBlogObj + 1092u, 10u); // 10 entries
+    mem.write32(kBlogObj + 1072u, kItemObj);
+    mem.write16(kItemObj + 28u, 3u); // 3 lines back
+    EXPECT_EQ(bfe::AdvRewindManager::get_selected_backlog_index(&mem), 3);
+
+    mem.write16(kItemObj + 28u, 256u); // "BACK" button
+    EXPECT_EQ(bfe::AdvRewindManager::get_selected_backlog_index(&mem), -1);
+
+    // Choice prompt detection
+    mem.write16(kMenuObj + 34u, 0u);
+    mem.write32(bfe::adv_addr::kMainState, 0u);
+    mem.write32(bfe::adv_addr::kSubState, 9u);
+    EXPECT_EQ(bfe::AdvRewindManager::is_adv_choice_active(&mem), true);
+    mem.write32(bfe::adv_addr::kSubState, 2u);
+    mem.write32(bfe::adv_addr::kSelObjPtr, 0u);
+    EXPECT_EQ(bfe::AdvRewindManager::is_adv_choice_active(&mem), false);
+    mem.write32(bfe::adv_addr::kSelObjPtr, 0x00320000u);
+    EXPECT_EQ(bfe::AdvRewindManager::is_adv_choice_active(&mem), true);
+    mem.write32(0x00299c44u, 1u); // in_battle
+    EXPECT_EQ(bfe::AdvRewindManager::is_adv_choice_active(&mem), false);
+    mem.write32(0x00299c44u, 0u);
+
+    // 3. restore_by_backlog_index writes slot 998 buffers, destroys existing message windows,
+    //    clears skip/auto/menu, invokes loader & rebuilds backlog
+    static uint32_t s_loaded_slot = 0;
+    static std::vector<std::pair<uint32_t, std::string>> s_rebuilt_logs;
+    static std::vector<std::pair<uint32_t, uint32_t>> s_destroyed_calls;
+    s_loaded_slot = 0;
+    s_rebuilt_logs.clear();
+    s_destroyed_calls.clear();
+
+    constexpr uint32_t kMockWinClose     = 0x00109010u;
+    constexpr uint32_t kMockWinDestroy   = 0x00109020u;
+    constexpr uint32_t kMockBoxClose     = 0x00109030u;
+    constexpr uint32_t kMockMiniClose    = 0x00109040u;
+    constexpr uint32_t kMockCursorClose  = 0x00109050u;
+
+    constexpr uint32_t kWinObj     = 0x00820000u;
+    constexpr uint32_t kWinVt      = 0x00820100u;
+    constexpr uint32_t kBoxObj     = 0x00820200u;
+    constexpr uint32_t kBoxVt      = 0x00820300u;
+    constexpr uint32_t kMiniObj    = 0x00820400u;
+    constexpr uint32_t kMiniVt     = 0x00820500u;
+    constexpr uint32_t kCursorObj  = 0x00820600u;
+    constexpr uint32_t kCursorVt   = 0x00820700u;
+
+    mem.write32(kWinObj, kWinVt);
+    mem.write32(kWinVt + 20u, kMockWinClose);
+    mem.write32(kWinVt + 40u, kMockWinDestroy);
+    mem.write32(bfe::adv_addr::kMsgWinArray, kWinObj);
+
+    mem.write32(kBoxObj, kBoxVt);
+    mem.write32(kBoxVt + 20u, kMockBoxClose);
+    mem.write32(bfe::adv_addr::kMsgBoxArray, kBoxObj);
+
+    mem.write32(kMiniObj, kMiniVt);
+    mem.write32(kMiniVt + 20u, kMockMiniClose);
+    mem.write32(bfe::adv_addr::kMiniCharArray, kMiniObj);
+
+    mem.write32(kCursorObj, kCursorVt);
+    mem.write32(kCursorVt + 20u, kMockCursorClose);
+    mem.write32(bfe::adv_addr::kMsgCursorPtr, kCursorObj);
+
+    auto mock_win_close    = [](bfe::CpuContext& c) { s_destroyed_calls.push_back({1u, c.u32(4)}); };
+    auto mock_win_destroy  = [](bfe::CpuContext& c) { s_destroyed_calls.push_back({2u, c.u32(4)}); };
+    auto mock_box_close    = [](bfe::CpuContext& c) { s_destroyed_calls.push_back({3u, c.u32(4)}); };
+    auto mock_mini_close   = [](bfe::CpuContext& c) { s_destroyed_calls.push_back({4u, c.u32(4)}); };
+    auto mock_cursor_close = [](bfe::CpuContext& c) { s_destroyed_calls.push_back({5u, c.u32(4)}); };
+    bfe::register_hle_hook(kMockWinClose,    mock_win_close,    "mock_win_close");
+    bfe::register_hle_hook(kMockWinDestroy,  mock_win_destroy,  "mock_win_destroy");
+    bfe::register_hle_hook(kMockBoxClose,    mock_box_close,    "mock_box_close");
+    bfe::register_hle_hook(kMockMiniClose,   mock_mini_close,   "mock_mini_close");
+    bfe::register_hle_hook(kMockCursorClose, mock_cursor_close, "mock_cursor_close");
+
+    auto mock_load = [](bfe::CpuContext& c) {
+        s_loaded_slot = c.u32(4);
+        c.mem->write32(bfe::adv_addr::kMainState, 8u);
+    };
+    auto mock_push = [](bfe::CpuContext& c) {
+        uint32_t vid = c.u32(4);
+        std::string txt = c.mem->read_cstr(c.u32(5), 1024u);
+        s_rebuilt_logs.push_back({vid, txt});
+    };
+    bfe::register_hle_hook(bfe::adv_addr::kFuncLoadSlot, mock_load, "mock_load_slot");
+    bfe::register_hle_hook(bfe::adv_addr::kFuncPushBacklog, mock_push, "mock_push_backlog");
+
+    bfe::CpuContext ctx;
+    ctx.reset();
+    ctx.mem = &mem;
+    mem.write16(kMenuObj + 34u, 7u);
+    mem.write8(bfe::adv_addr::kSkipToggleFlag, 1u);
+    mem.write8(bfe::adv_addr::kAutoToggleFlag, 1u);
+
+    // History is [LINE2(tag=2), LINE3(tag=3), LINE4(tag=4), LINE5(tag=5)].
+    // Jump to backlog_idx = 2 -> LINE3 (pos=1).
+    EXPECT_EQ(mgr.restore_by_backlog_index(ctx, 2), true);
+    // Existing message window objects must be gracefully destroyed and pointer slots cleared
+    EXPECT_EQ(s_destroyed_calls.size(), 5u);
+    EXPECT_EQ(s_destroyed_calls[0].first, 5u); EXPECT_EQ(s_destroyed_calls[0].second, kCursorObj);
+    EXPECT_EQ(s_destroyed_calls[1].first, 1u); EXPECT_EQ(s_destroyed_calls[1].second, kWinObj);
+    EXPECT_EQ(s_destroyed_calls[2].first, 2u); EXPECT_EQ(s_destroyed_calls[2].second, kWinObj);
+    EXPECT_EQ(s_destroyed_calls[3].first, 4u); EXPECT_EQ(s_destroyed_calls[3].second, kMiniObj);
+    EXPECT_EQ(s_destroyed_calls[4].first, 3u); EXPECT_EQ(s_destroyed_calls[4].second, kBoxObj);
+    EXPECT_EQ(mem.read32(bfe::adv_addr::kMsgWinArray), 0u);
+    EXPECT_EQ(mem.read32(bfe::adv_addr::kMsgBoxArray), 0u);
+    EXPECT_EQ(mem.read32(bfe::adv_addr::kMiniCharArray), 0u);
+    EXPECT_EQ(mem.read32(bfe::adv_addr::kMsgCursorPtr), 0u);
+    EXPECT_EQ(s_loaded_slot, 998u);
+    EXPECT_EQ(mem.read8(bfe::adv_addr::kSlot998Main), 3u);
+    EXPECT_EQ(mem.read8(bfe::adv_addr::kSlot998VarDst), 13u);
+    EXPECT_EQ(mem.read8(bfe::adv_addr::kSlot998BatDst), 23u);
+    EXPECT_EQ(mem.read16(kMenuObj + 34u), 0u);
+    EXPECT_EQ(mem.read8(bfe::adv_addr::kSkipToggleFlag), 0u);
+    EXPECT_EQ(mem.read8(bfe::adv_addr::kAutoToggleFlag), 0u);
+    EXPECT_EQ(mem.read32(bfe::adv_addr::kSubState), 2u);
+    // Rebuilt backlog has 0..target_pos-1 (only LINE2); LINE3 will be added by main_st==9
+    EXPECT_EQ(s_rebuilt_logs.size(), 1u);
+    EXPECT_EQ(s_rebuilt_logs[0].first, 102u);
+    EXPECT_EQ(s_rebuilt_logs[0].second == "LINE2", true);
+    // History truncated to [LINE2, LINE3] and next capture suppressed once
+    EXPECT_EQ(mgr.count(), 2u);
+    EXPECT_EQ(mgr.is_suppress_next_capture(), true);
+    EXPECT_EQ(mgr.capture_from_guest(ctx, 103u, "LINE3"), false);
+    EXPECT_EQ(mgr.is_suppress_next_capture(), false);
+    EXPECT_EQ(mgr.count(), 2u);
+
+    bfe::register_hle_hook(bfe::adv_addr::kFuncLoadSlot, nullptr, "mock_load_slot");
+    bfe::register_hle_hook(bfe::adv_addr::kFuncPushBacklog, nullptr, "mock_push_backlog");
+    bfe::register_hle_hook(kMockWinClose,    nullptr, "mock_win_close");
+    bfe::register_hle_hook(kMockWinDestroy,  nullptr, "mock_win_destroy");
+    bfe::register_hle_hook(kMockBoxClose,    nullptr, "mock_box_close");
+    bfe::register_hle_hook(kMockMiniClose,   nullptr, "mock_mini_close");
+    bfe::register_hle_hook(kMockCursorClose, nullptr, "mock_cursor_close");
+
+    // 4. Jump confirmation dialog (DPAD + CIRCLE / CROSS) & OverlayUiCanvas::render_confirm
+    bfe::AppUiController ui;
+    ui.init("", "");
+    ui.open_jump_confirm(5);
+    EXPECT_EQ(ui.is_confirm_open(), true);
+    EXPECT_EQ(ui.display_config().overlay.confirm_cursor, 0); // OK
+
+    // While confirm dialog is open, game pad input is suppressed
+    EXPECT_EQ(ui.process_pad_input(bfe::PS2_BTN_RIGHT), 0u);
+    EXPECT_EQ(ui.display_config().overlay.confirm_cursor, 1); // CANCEL
+    EXPECT_EQ(ui.process_pad_input(0u), 0u);
+    EXPECT_EQ(ui.process_pad_input(bfe::PS2_BTN_CIRCLE), 0u); // Confirm CANCEL
+    EXPECT_EQ(ui.is_confirm_open(), false);
+    int out_idx = -99;
+    EXPECT_EQ(ui.consume_confirm_result(&out_idx) == bfe::ConfirmResult::Cancelled, true);
+    EXPECT_EQ(out_idx, -1);
+
+    // Open again, move to CANCEL then back to OK, press CIRCLE -> Confirmed with idx=7
+    ui.open_jump_confirm(7);
+    ui.process_pad_input(0u);
+    ui.process_pad_input(bfe::PS2_BTN_LEFT);
+    EXPECT_EQ(ui.display_config().overlay.confirm_cursor, 1);
+    ui.process_pad_input(0u);
+    ui.process_pad_input(bfe::PS2_BTN_LEFT);
+    EXPECT_EQ(ui.display_config().overlay.confirm_cursor, 0);
+    ui.process_pad_input(0u);
+    ui.process_pad_input(bfe::PS2_BTN_CIRCLE);
+    EXPECT_EQ(ui.is_confirm_open(), false);
+    EXPECT_EQ(ui.consume_confirm_result(&out_idx) == bfe::ConfirmResult::Confirmed, true);
+    EXPECT_EQ(out_idx, 7);
+
+    // Open again and cancel with CROSS
+    ui.open_jump_confirm(2);
+    ui.process_pad_input(0u);
+    ui.process_pad_input(bfe::PS2_BTN_CROSS);
+    EXPECT_EQ(ui.is_confirm_open(), false);
+    EXPECT_EQ(ui.consume_confirm_result(&out_idx) == bfe::ConfirmResult::Cancelled, true);
+
+    // Render confirmation dialog RGBA8
+    ui.open_jump_confirm(3);
+    std::vector<uint32_t> dlg_rgba;
+    bfe::OverlayUiCanvas::render_confirm(ui.display_config().overlay, dlg_rgba);
+    EXPECT_EQ(dlg_rgba.size(), static_cast<size_t>(bfe::OverlayUiCanvas::kConfirmW * bfe::OverlayUiCanvas::kConfirmH));
+    EXPECT_EQ(dlg_rgba[0] != 0u, true);
+
+    // 5. Scene detection continuity across main_st == 8 / 9 (rewind/jump restore transition)
+    bfe::reset_scene_detector_state();
+    mem.write32(bfe::adv_addr::kSelObjPtr, 0u);
+    mem.write32(bfe::adv_addr::kModalObjPtr, 0u);
+    mem.write16(kMenuObj + 34u, 0u);
+    mem.write32(bfe::adv_addr::kMainState, 0u);
+    mem.write32(bfe::adv_addr::kSubState, 2u);
+    bfe::SceneMode sm = bfe::SceneMode::Other;
+    bool bl = false;
+    bfe::detect_game_scene(&mem, sm, bl);
+    EXPECT_EQ(sm == bfe::SceneMode::AdvNormal, true);
+
+    mem.write32(bfe::adv_addr::kMainState, 8u);
+    bfe::detect_game_scene(&mem, sm, bl);
+    EXPECT_EQ(sm == bfe::SceneMode::AdvNormal, true);
+
+    mem.write32(bfe::adv_addr::kMainState, 9u);
+    bfe::detect_game_scene(&mem, sm, bl);
+    EXPECT_EQ(sm == bfe::SceneMode::AdvNormal, true);
+
+    // 6. AdvHideWindow waits until CMessageWindow hide animation (state==4) finishes (state==5)
+    mem.write32(bfe::adv_addr::kMainState, 5u);
+    mem.write16(kMenuObj + 34u, 4u); // menu_st == 4 (VIEW SCREEN / hide window)
+    mem.write32(bfe::adv_addr::kMsgWinArray, kWinObj);
+    mem.write32(kWinObj + 60u, 4u);  // hiding animation in progress -> keep AdvNormal
+    bfe::detect_game_scene(&mem, sm, bl);
+    EXPECT_EQ(sm == bfe::SceneMode::AdvNormal, true);
+
+    mem.write32(kWinObj + 60u, 5u);  // fully hidden -> switch to AdvHideWindow
+    bfe::detect_game_scene(&mem, sm, bl);
+    EXPECT_EQ(sm == bfe::SceneMode::AdvHideWindow, true);
+
+    mem.write32(bfe::adv_addr::kMsgWinArray, 0u);
+    bfe::reset_scene_detector_state();
+}
+
+void test_adv_voice_continue() {
+    // 1. Pure caller-address decision helper
+    EXPECT_EQ(bfe::hle_should_suppress_adv_voice_stop(false, 0x0018550cu), false);
+    EXPECT_EQ(bfe::hle_should_suppress_adv_voice_stop(false, 0x00185584u), false);
+    EXPECT_EQ(bfe::hle_should_suppress_adv_voice_stop(false, 0x00186810u), false);
+    EXPECT_EQ(bfe::hle_should_suppress_adv_voice_stop(true,  0x0018550cu), true);
+    EXPECT_EQ(bfe::hle_should_suppress_adv_voice_stop(true,  0x00185584u), true);
+    EXPECT_EQ(bfe::hle_should_suppress_adv_voice_stop(true,  0x00186810u), true);
+    // Scene exit / load / battle / title (0x00138be0) and backlog close (0x00166274) must still stop
+    EXPECT_EQ(bfe::hle_should_suppress_adv_voice_stop(true,  0x00138be0u), false);
+    EXPECT_EQ(bfe::hle_should_suppress_adv_voice_stop(true,  0x00166274u), false);
+
+    // 2. End-to-end verification with AudioMixer + AppUiController + hle_adv_stop_voice
+    auto make_minimal_adx = []() {
+        std::vector<uint8_t> adx(40 + 18 * 4, 0);
+        adx[0] = 0x80; adx[1] = 0x00;
+        adx[2] = 0x00; adx[3] = 36;   // data_offset = 40
+        adx[4] = 3;                   // ADX encoding
+        adx[5] = 18;                  // block_size
+        adx[6] = 4;                   // bitdepth
+        adx[7] = 1;                   // mono
+        // sample_rate = 24000 (0x00005DC0)
+        adx[8] = 0x00; adx[9] = 0x00; adx[10] = 0x5D; adx[11] = 0xC0;
+        // total_samples = 128 (4 blocks * 32)
+        adx[12] = 0x00; adx[13] = 0x00; adx[14] = 0x00; adx[15] = 128;
+        // hp_freq = 500
+        adx[16] = 0x01; adx[17] = 0xF4;
+        adx[18] = 3; // version 3
+        return adx;
+    };
+
+    bfe::EeMemory mem;
+    bfe::CpuContext ctx;
+    ctx.reset();
+    ctx.mem = &mem;
+
+    bfe::AudioMixer audio;
+    EXPECT_EQ(audio.init(false), true);
+
+    bfe::AppUiController ui;
+    ui.init("", "");
+
+    bfe::HleConfig hcfg;
+    hcfg.audio = &audio;
+    hcfg.ui = &ui;
+    bfe::hle_init(hcfg);
+
+    constexpr uint32_t kVoiceHandle = 0x7F200010u;
+    mem.write32(0x002590E8u, kVoiceHandle);
+
+    auto adx_a = make_minimal_adx();
+    EXPECT_EQ(audio.adxt_start_mem(kVoiceHandle, adx_a.data(), adx_a.size()), true);
+    mem.write16(0x00515B60u, 2u);
+    EXPECT_EQ(audio.adxt_get_stat(kVoiceHandle), 3); // PLAYING
+
+    // Voice continue ON: text-advance/clear callers must NOT stop the playing voice
+    ui.mutable_config().voice_continue = true;
+    for (uint32_t ra : { 0x00186810u, 0x0018550cu, 0x00185584u }) {
+        ctx.set_u32(31, ra);
+        bfe::hle_adv_stop_voice(ctx);
+        EXPECT_EQ(audio.adxt_get_stat(kVoiceHandle), 3);
+        EXPECT_EQ(mem.read16(0x00515B60u), 2u);
+    }
+
+    // Starting the next voice replaces the current stream cleanly
+    uint64_t plays_before = audio.stats().voice_plays;
+    auto adx_b = make_minimal_adx();
+    EXPECT_EQ(audio.adxt_start_mem(kVoiceHandle, adx_b.data(), adx_b.size()), true);
+    EXPECT_EQ(audio.stats().voice_plays, plays_before + 1u);
+    EXPECT_EQ(audio.adxt_get_stat(kVoiceHandle), 3);
+
+    // Scene exit (0x00138be0) must stop the voice even when voice_continue is ON
+    ctx.set_u32(31, 0x00138be0u);
+    bfe::hle_adv_stop_voice(ctx);
+    EXPECT_EQ(audio.adxt_get_stat(kVoiceHandle), 5); // PLAYEND / stopped
+    EXPECT_EQ(mem.read16(0x00515B60u), 0u);
+
+    // Backlog close (0x00166274) must also stop the voice even when voice_continue is ON
+    EXPECT_EQ(audio.adxt_start_mem(kVoiceHandle, adx_a.data(), adx_a.size()), true);
+    mem.write16(0x00515B60u, 2u);
+    ctx.set_u32(31, 0x00166274u);
+    bfe::hle_adv_stop_voice(ctx);
+    EXPECT_EQ(audio.adxt_get_stat(kVoiceHandle), 5);
+    EXPECT_EQ(mem.read16(0x00515B60u), 0u);
+
+    // Voice continue OFF: text-advance caller (0x00186810) stops the voice normally
+    ui.mutable_config().voice_continue = false;
+    EXPECT_EQ(audio.adxt_start_mem(kVoiceHandle, adx_a.data(), adx_a.size()), true);
+    mem.write16(0x00515B60u, 2u);
+    ctx.set_u32(31, 0x00186810u);
+    bfe::hle_adv_stop_voice(ctx);
+    EXPECT_EQ(audio.adxt_get_stat(kVoiceHandle), 5);
+    EXPECT_EQ(mem.read16(0x00515B60u), 0u);
+
+    // Clean up global HLE config pointers before stack objects go out of scope
+    bfe::HleConfig empty_cfg;
+    bfe::hle_init(empty_cfg);
+    audio.shutdown();
+}
+
+void test_adv_face_dst_alpha_and_battle_bg_tag() {
+    // 1. Verify battle background tile tag (pos[2] = 512.0f -> z = -2.0f) is distinct from
+    //    ADV character stand tag (pos[2] = 256.0f -> z = -1.0f) and stays in the wide BG layer.
+    struct CaptureRenderer final : bfe::IRenderer {
+        float last_z = 999.0f;
+        const char* backend_name() const override { return "Capture"; }
+        bool init(int, int, bool) override { return true; }
+        void shutdown() override {}
+        void begin_frame() override {}
+        void end_frame() override {}
+        void clear(uint8_t, uint8_t, uint8_t, uint8_t) override {}
+        void set_scissor(int, int, int, int) override {}
+        void set_blend(const bfe::GsBlendState&) override {}
+        void set_alpha_test(const bfe::GsAlphaTestState&) override {}
+        void set_depth_test(const bfe::GsDepthTestState&) override {}
+        void upload_texture(uint64_t, int, int, const uint32_t*) override {}
+        bool has_texture(uint64_t) const override { return true; }
+        void draw_triangles(const bfe::GsVertex* verts, size_t count, uint64_t, bool, bool) override {
+            if (verts && count > 0) last_z = verts[0].z;
+        }
+        bool save_png(const std::string&) override { return false; }
+        bool pump_events() override { return true; }
+    };
+
+    CaptureRenderer cap;
+    bfe::GsState gs;
+    gs.set_renderer(&cap);
+    std::vector<uint8_t> vu_mem(16384, 0);
+    auto write_tri_z = [&](float z_in) {
+        std::memset(vu_mem.data(), 0, 6 * 16);
+        float p0[4] = { 10.0f, 10.0f, z_in, 0.0f };
+        float p1[4] = { 50.0f, 10.0f, z_in, 0.0f };
+        float p2[4] = { 50.0f, 50.0f, z_in, 0.0f };
+        uint32_t col[4] = { 128, 128, 128, 128 };
+        std::memcpy(vu_mem.data() + 0 * 16, p0, 16);
+        std::memcpy(vu_mem.data() + 1 * 16, col, 16);
+        std::memcpy(vu_mem.data() + 2 * 16, p1, 16);
+        std::memcpy(vu_mem.data() + 3 * 16, col, 16);
+        std::memcpy(vu_mem.data() + 4 * 16, p2, 16);
+        std::memcpy(vu_mem.data() + 5 * 16, col, 16);
+        // PACKED, nreg=2 (RGBAQ=1, XYZ2=5 -> 0x51), PRE=1, PRIM=3 (TRIANGLE)
+        uint64_t tag_lo = 3ull | (1ull << 46) | (3ull << 47) | (2ull << 60);
+        uint64_t tag_hi = 0x51ull;
+        EXPECT_EQ(gs.submit_vu1_2d_strip(tag_lo, tag_hi, 0.0f, 0.0f, 3u, false, vu_mem.data(), 0u), true);
+    };
+
+    write_tri_z(256.0f);
+    EXPECT_EQ(cap.last_z, -1.0f);
+    write_tri_z(512.0f);
+    EXPECT_EQ(cap.last_z, -2.0f);
+    write_tri_z(0.0f);
+    EXPECT_EQ(cap.last_z >= 0.0f, true);
+
+    // Event-battle wide layer classification: z=-2.0f (battle BG) -> true, z=-1.0f (stand) -> false
+    bfe::DisplayConfig disp{};
+    disp.adv_mode = bfe::AdvDisplayMode::FIT_4_3;
+    disp.scene_mode = bfe::SceneMode::AdvNormal;
+    disp.event_battle_active = true;
+    disp.battle_virt_w = bfe::kBattleWideVirtW;
+    bool ui_started = false;
+    bfe::GsVertex battle_bg_v[3] = { {0, 0, -2.0f}, {128, 0, -2.0f}, {128, 120, -2.0f} };
+    bfe::GsVertex stand_v[3]     = { {180, 40, -1.0f}, {460, 40, -1.0f}, {460, 448, -1.0f} };
+    EXPECT_EQ(bfe::is_adv_wide_bg_layer(battle_bg_v, 3, true, disp, ui_started), true);
+    EXPECT_EQ(bfe::is_adv_wide_bg_layer(stand_v, 3, true, disp, ui_started), false);
+
+    // 2. Verify 2-pass ADV face/stand DST_ALPHA compositing on SoftwareRenderer:
+    //    Pass 1: (0 - Cd) * As + Cd with mask alpha=128 in center and 0 on border -> fb.a = mask
+    //    Pass 2: (Cs - 0) * Ad + Cd (c=1 DST_ALPHA) with bright white face texture everywhere ->
+    //            border pixels MUST remain pure background blue with zero seam/border box!
+    std::unique_ptr<bfe::IRenderer> sw(bfe::create_software_renderer());
+    EXPECT_EQ(sw->init(640, 448, true), true);
+    sw->begin_frame();
+    sw->clear(20, 40, 200, 255); // Background blue
+
+    std::vector<uint32_t> mask_px(16 * 16, 0x00000000u);
+    std::vector<uint32_t> face_px(16 * 16, 0xFFFFFFFFu); // White everywhere (including border)
+    for (int y = 4; y < 12; ++y) {
+        for (int x = 4; x < 12; ++x) {
+            mask_px[static_cast<size_t>(y) * 16u + static_cast<size_t>(x)] = 0xFF000000u; // alpha=255 in center
+        }
+    }
+    sw->upload_texture(1001ull, 16, 16, mask_px.data());
+    sw->upload_texture(1002ull, 16, 16, face_px.data());
+
+    bfe::GsVertex quad[6] = {
+        { 100.0f, 100.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0, 0, 0, 128 },
+        { 116.0f, 100.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0, 0, 0, 128 },
+        { 116.0f, 116.0f, 0.0f, 1.0f, 1.0f, 1.0f, 0, 0, 0, 128 },
+        { 100.0f, 100.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0, 0, 0, 128 },
+        { 116.0f, 116.0f, 0.0f, 1.0f, 1.0f, 1.0f, 0, 0, 0, 128 },
+        { 100.0f, 116.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0, 0, 0, 128 },
+    };
+    // Pass 1: mask knockout a=0,b=1,c=0,d=1
+    bfe::GsBlendState bl1{ true, 0, 1, 0, 1, 0 };
+    sw->set_blend(bl1);
+    sw->draw_triangles(quad, 6, 1001ull, true, true);
+
+    // Pass 2: color DST_ALPHA add a=0,b=2,c=1,d=1
+    for (int i = 0; i < 6; ++i) { quad[i].r = 128; quad[i].g = 128; quad[i].b = 128; quad[i].a = 128; }
+    bfe::GsBlendState bl2{ true, 0, 2, 1, 1, 0 };
+    sw->set_blend(bl2);
+    sw->draw_triangles(quad, 6, 1002ull, true, true);
+    sw->end_frame();
+
+    const std::string png_path = "logs/dst_alpha_unit_test.png";
+    EXPECT_EQ(sw->save_png(png_path), true);
+    int rw = 0, rh = 0;
+    std::vector<uint32_t> img;
+    EXPECT_EQ(bfe::read_rgba8_png(png_path, rw, rh, img), true);
+    EXPECT_EQ(rw, 640);
+    EXPECT_EQ(rh, 448);
+    // Border pixel (101, 102) inside quad (off diagonal) but outside mask: must stay pure background blue (20, 40, 200)
+    uint32_t border_px = img[102u * 640u + 101u];
+    EXPECT_EQ(border_px & 0xFFu, 20u);
+    EXPECT_EQ((border_px >> 8) & 0xFFu, 40u);
+    EXPECT_EQ((border_px >> 16) & 0xFFu, 200u);
+    // Center pixel (107, 109) inside mask (off diagonal): must be pure white (255, 255, 255)
+    uint32_t center_px = img[109u * 640u + 107u];
+    EXPECT_EQ(center_px & 0xFFu, 255u);
+    EXPECT_EQ((center_px >> 8) & 0xFFu, 255u);
+    EXPECT_EQ((center_px >> 16) & 0xFFu, 255u);
+    sw->shutdown();
+}
+
+void test_weapon_dev_chart_and_gotf_font() {
+    // 1. Synthetic development table test (verifies DAG depth, remaining uses, state classification, navigation)
+    std::vector<uint8_t> syn_tbl(static_cast<size_t>(bfe::kWeaponChartCount) * 24u, 0xFFu);
+    auto set_prereq = [&](int wid, int slot, int32_t pid, int32_t req_base) {
+        uint8_t* p = syn_tbl.data() + static_cast<size_t>(wid) * 24u + static_cast<size_t>(slot) * 8u;
+        std::memcpy(p + 0, &pid, 4);
+        std::memcpy(p + 4, &req_base, 4);
+    };
+    // w00 -> w01 (req 25+25=50) -> w02 (req 50+25=75)
+    set_prereq(1, 0, 0, 25);
+    set_prereq(2, 0, 1, 50);
+
+    bfe::WeaponChartData chart;
+    EXPECT_EQ(chart.load_from_dev_table(syn_tbl.data(), syn_tbl.size()), true);
+    EXPECT_EQ(chart.weapon(1).num_prereqs, 1);
+    EXPECT_EQ(chart.weapon(1).prereqs[0].prereq_id, 0);
+    EXPECT_EQ(chart.weapon(1).prereqs[0].req_count, 50);
+    EXPECT_EQ(chart.weapon(0).children.size(), 1u);
+    EXPECT_EQ(chart.weapon(0).children[0], 1);
+
+    const auto& lay_all = chart.layout(bfe::WeaponChartTab::ALL);
+    EXPECT_EQ(lay_all.nodes.size(), static_cast<size_t>(bfe::kWeaponChartCount));
+    EXPECT_EQ(lay_all.find_node(0)->col, 0);
+    EXPECT_EQ(lay_all.find_node(1)->col, 1);
+    EXPECT_EQ(lay_all.find_node(2)->col, 2);
+
+    // Runtime snapshot from EeMemory
+    bfe::EeMemory mem;
+    uint8_t* ram = mem.main_ram();
+    // w00: owned, Lv2 (1), 32 uses
+    ram[bfe::kWeaponStatusArrayAddr + 0 * 72 + 0] = 5;
+    ram[bfe::kWeaponStatusArrayAddr + 0 * 72 + 1] = 1;
+    int32_t u0 = 32;
+    std::memcpy(ram + bfe::kWeaponStatusArrayAddr + 0 * 72 + 8, &u0, 4);
+    // w01: available (raw state 2)
+    ram[bfe::kWeaponStatusArrayAddr + 1 * 72 + 0] = 2;
+    // w02: developing via dev manager pointer
+    uint32_t fake_mgr = 0x00400000u;
+    std::memcpy(ram + bfe::kWeaponDevMgrPtrAddr, &fake_mgr, 4);
+    int32_t dev_w2 = 2 * 3;
+    std::memcpy(ram + fake_mgr + 10076u, &dev_w2, 4);
+
+    bfe::WeaponChartSnapshot snap;
+    chart.read_runtime_snapshot(&mem, snap);
+    EXPECT_EQ(snap.status[0].state == bfe::WeaponDevState::Owned, true);
+    EXPECT_EQ(snap.status[0].level, 1);
+    EXPECT_EQ(snap.status[0].usage_count, 32);
+    EXPECT_EQ(snap.status[1].state == bfe::WeaponDevState::Available, true);
+    EXPECT_EQ(snap.status[2].state == bfe::WeaponDevState::Developing, true);
+    EXPECT_EQ(bfe::WeaponChartData::remaining_uses(chart.weapon(1).prereqs[0], snap), 18); // 50 - 32
+    EXPECT_EQ(chart.navigate(bfe::WeaponChartTab::ALL, 0, 1, 0), 1);
+    EXPECT_EQ(chart.navigate(bfe::WeaponChartTab::ALL, 1, 1, 0), 2);
+    EXPECT_EQ(chart.navigate(bfe::WeaponChartTab::ALL, 2, -1, 0), 1);
+
+    // 2. Real disc assets test (if assets/disc is present): verify GOTF.MRG, TOORU.WAZ, and preview PNG
+    if (std::filesystem::exists("assets/disc/SLPM_659.04") && std::filesystem::exists("assets/disc/GOTF.MRG")) {
+        bfe::DiscFs disc;
+        EXPECT_EQ(disc.mount("assets/disc"), true);
+        bfe::EeMemory real_mem;
+        uint32_t entry = 0;
+        EXPECT_EQ(real_mem.load_elf("assets/disc/SLPM_659.04", &entry), true);
+
+        bfe::GotfSmallFont font;
+        EXPECT_EQ(font.load(&disc, &real_mem), true);
+        EXPECT_EQ(font.is_loaded(), true);
+
+        bfe::WeaponChartData real_chart;
+        EXPECT_EQ(real_chart.load_from_disc_and_memory(&disc, &real_mem), true);
+        // Verify real development relationships from SLPM_659.04
+        EXPECT_EQ(real_chart.weapon(3).num_prereqs, 1);
+        EXPECT_EQ(real_chart.weapon(3).prereqs[0].prereq_id, 2);
+        EXPECT_EQ(real_chart.weapon(3).prereqs[0].req_count, 50);
+        EXPECT_EQ(real_chart.weapon(31).num_prereqs, 3); // Energy Field has 3 prereqs
+
+        // Populate realistic mid-game weapon states into real_mem for visual preview
+        uint8_t* rram = real_mem.main_ram();
+        const int initial_ids[] = { 0, 1, 2, 4, 17, 23, 26, 32, 33, 34, 45, 56 };
+        for (int id : initial_ids) {
+            rram[bfe::kWeaponStatusArrayAddr + static_cast<size_t>(id) * 72u + 0] = 5; // Owned
+            rram[bfe::kWeaponStatusArrayAddr + static_cast<size_t>(id) * 72u + 1] = 1; // Lv2
+            int32_t u = 35;
+            std::memcpy(rram + bfe::kWeaponStatusArrayAddr + static_cast<size_t>(id) * 72u + 8, &u, 4);
+        }
+        // w02 (Arm Upper) = 50 uses -> w03 (Boost Upper) Available
+        int32_t u2 = 50;
+        std::memcpy(rram + bfe::kWeaponStatusArrayAddr + 2u * 72u + 8, &u2, 4);
+        rram[bfe::kWeaponStatusArrayAddr + 3u * 72u + 0] = 2; // Available
+        // w04 (Low Kick) = 60 uses -> w06 (Jumping Knee) Owned, 40 uses
+        int32_t u4 = 60;
+        std::memcpy(rram + bfe::kWeaponStatusArrayAddr + 4u * 72u + 8, &u4, 4);
+        rram[bfe::kWeaponStatusArrayAddr + 6u * 72u + 0] = 5;
+        int32_t u6 = 40;
+        std::memcpy(rram + bfe::kWeaponStatusArrayAddr + 6u * 72u + 8, &u6, 4);
+        // w23 (Gatling Rod) = 75 uses -> w07 (Side Step Kick) Owned, 52 uses
+        int32_t u23 = 75;
+        std::memcpy(rram + bfe::kWeaponStatusArrayAddr + 23u * 72u + 8, &u23, 4);
+        rram[bfe::kWeaponStatusArrayAddr + 7u * 72u + 0] = 5;
+        int32_t u7 = 52;
+        std::memcpy(rram + bfe::kWeaponStatusArrayAddr + 7u * 72u + 8, &u7, 4);
+
+        bfe::OverlayMenuState ov{};
+        ov.chart_open = true;
+        ov.chart_tab = static_cast<int>(bfe::WeaponChartTab::MELEE);
+        ov.chart_selected_id = 8; // Boost Kick (requires w07 >= 75, w06 >= 75)
+        real_chart.read_runtime_snapshot(&real_mem, ov.chart_snapshot);
+
+        std::vector<uint32_t> rgba;
+        bfe::OverlayUiCanvas::render_weapon_chart(ov, real_chart, font, rgba);
+        EXPECT_EQ(rgba.size(), static_cast<size_t>(bfe::OverlayUiCanvas::kChartW * bfe::OverlayUiCanvas::kChartH));
+        EXPECT_EQ(bfe::write_rgba8_png("logs/weapon_chart_preview.png",
+                                       bfe::OverlayUiCanvas::kChartW,
+                                       bfe::OverlayUiCanvas::kChartH,
+                                       reinterpret_cast<const uint8_t*>(rgba.data())), true);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1817,6 +2447,10 @@ int main() {
     run_test("empty_vsync_frame_preserves_display", test_empty_vsync_frame_preserves_display);
     run_test("battle_pause_filter_widescreen_expansion", test_battle_pause_filter_widescreen_expansion);
     run_test("battle_open_combat_centering", test_battle_open_combat_centering);
+    run_test("adv_rewind_and_backlog_jump", test_adv_rewind_and_backlog_jump);
+    run_test("adv_voice_continue", test_adv_voice_continue);
+    run_test("adv_face_dst_alpha_and_battle_bg_tag", test_adv_face_dst_alpha_and_battle_bg_tag);
+    run_test("weapon_dev_chart_and_gotf_font", test_weapon_dev_chart_and_gotf_font);
     std::printf("Results: %d passed, %d failed\n", g_passed, g_failed);
     return (g_failed == 0) ? 0 : 1;
 }

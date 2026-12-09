@@ -2078,8 +2078,11 @@ bool GsState::submit_vu1_2d_strip(uint64_t gif_tag_lo, uint64_t gif_tag_hi,
 
         int32_t x16 = static_cast<int32_t>((pos[0] + off_x) * 16.0f) & 0xFFFF;
         int32_t y16 = static_cast<int32_t>((pos[1] + off_y) * 16.0f) & 0xFFFF;
-        const bool is_stand_tag = (pos[2] >= 128.0f);
-        uint32_t z_raw = static_cast<uint32_t>(static_cast<int32_t>((is_stand_tag ? (pos[2] - 256.0f) : pos[2]) * 16.0f));
+        const bool is_battle_bg_tag = (pos[2] >= 384.0f);
+        const bool is_stand_tag = (!is_battle_bg_tag && pos[2] >= 128.0f);
+        const float z_untagged = is_battle_bg_tag ? (pos[2] - 512.0f)
+                               : (is_stand_tag ? (pos[2] - 256.0f) : pos[2]);
+        uint32_t z_raw = static_cast<uint32_t>(static_cast<int32_t>(z_untagged * 16.0f));
         uint32_t z_val = is_xyzf ? ((z_raw >> 4) & 0xFFFFFFu) : z_raw;
         uint32_t adc_raw = static_cast<uint32_t>(static_cast<int32_t>(pos[3] * 16.0f));
         kick[v] = ((adc_raw & 0x8000u) == 0);
@@ -2102,7 +2105,7 @@ bool GsState::submit_vu1_2d_strip(uint64_t gif_tag_lo, uint64_t gif_tag_hi,
         GsVertex& gv = verts[v];
         gv.x = static_cast<float>(x16 - ofx) * kInv16;
         gv.y = static_cast<float>(y16 - ofy) * kInv16;
-        gv.z = is_stand_tag ? -1.0f : (static_cast<float>(z_val) * kInvZ);
+        gv.z = is_battle_bg_tag ? -2.0f : (is_stand_tag ? -1.0f : (static_cast<float>(z_val) * kInvZ));
         gv.u = u_val;
         gv.v = v_val;
         gv.q = 1.0f;
@@ -2254,8 +2257,11 @@ bool GsState::submit_vu1_sprite(uint64_t gif_tag_lo, uint64_t gif_tag_hi,
     int32_t y0_16 = static_cast<int32_t>((p0[1] + off_y) * 16.0f) & 0xFFFF;
     int32_t x1_16 = static_cast<int32_t>((p1[0] + off_x) * 16.0f) & 0xFFFF;
     int32_t y1_16 = static_cast<int32_t>((p1[1] + off_y) * 16.0f) & 0xFFFF;
-    const bool is_stand_tag = (p1[2] >= 128.0f || p0[2] >= 128.0f);
-    uint32_t z_raw = static_cast<uint32_t>(static_cast<int32_t>((is_stand_tag ? (p1[2] - 256.0f) : p1[2]) * 16.0f));
+    const bool is_battle_bg_tag = (p1[2] >= 384.0f || p0[2] >= 384.0f);
+    const bool is_stand_tag = (!is_battle_bg_tag && (p1[2] >= 128.0f || p0[2] >= 128.0f));
+    const float z_untagged = is_battle_bg_tag ? (p1[2] - 512.0f)
+                           : (is_stand_tag ? (p1[2] - 256.0f) : p1[2]);
+    uint32_t z_raw = static_cast<uint32_t>(static_cast<int32_t>(z_untagged * 16.0f));
     uint32_t z_val = is_xyzf ? ((z_raw >> 4) & 0xFFFFFFu) : z_raw;
 
     float u0 = cur_u_, v0 = cur_v_, u1 = cur_u_, v1 = cur_v_;
@@ -2275,7 +2281,7 @@ bool GsState::submit_vu1_sprite(uint64_t gif_tag_lo, uint64_t gif_tag_hi,
     float fy0 = static_cast<float>(y0_16 - ofy) * kInv16;
     float fx1 = static_cast<float>(x1_16 - ofx) * kInv16;
     float fy1 = static_cast<float>(y1_16 - ofy) * kInv16;
-    float fz  = is_stand_tag ? -1.0f : (static_cast<float>(z_val) * kInvZ);
+    float fz  = is_battle_bg_tag ? -2.0f : (is_stand_tag ? -1.0f : (static_cast<float>(z_val) * kInvZ));
     uint8_t cr = static_cast<uint8_t>(col[0] & 0xFFu);
     uint8_t cg = static_cast<uint8_t>(col[1] & 0xFFu);
     uint8_t cb = static_cast<uint8_t>(col[2] & 0xFFu);

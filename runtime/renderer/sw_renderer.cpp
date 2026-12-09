@@ -1,6 +1,8 @@
 #include "renderer.h"
 #include "display_transform.h"
 #include "overlay_ui.h"
+#include "gotf_font.h"
+#include "weapon_chart.h"
 #include "png_writer.h"
 #include <algorithm>
 #include <cmath>
@@ -80,13 +82,29 @@ public:
                 draw_native_quad(static_cast<float>(width_) - ox, 0.0f, static_cast<float>(width_), static_cast<float>(height_),
                                  u_r, 0.0f, 1.0f, 1.0f, kWallpaperTexKey_, false);
             }
-            if (disp_cfg_.overlay.open) {
+            if (disp_cfg_.overlay.chart_open) {
+                OverlayUiCanvas::render_weapon_chart(disp_cfg_.overlay, global_weapon_chart_data(),
+                                                     global_gotf_font(), chart_rgba_);
+                upload_texture(kOverlayChartKey_, OverlayUiCanvas::kChartW, OverlayUiCanvas::kChartH, chart_rgba_.data());
+                float cx = (static_cast<float>(width_) - OverlayUiCanvas::kChartW) * 0.5f;
+                float cy = (static_cast<float>(height_) - OverlayUiCanvas::kChartH) * 0.5f;
+                draw_native_quad(cx, cy, cx + OverlayUiCanvas::kChartW, cy + OverlayUiCanvas::kChartH,
+                                 0.0f, 0.0f, 1.0f, 1.0f, kOverlayChartKey_, true);
+            } else if (disp_cfg_.overlay.open) {
                 OverlayUiCanvas::render_menu(disp_cfg_, app_cfg_, menu_rgba_);
                 upload_texture(kOverlayMenuKey_, OverlayUiCanvas::kMenuW, OverlayUiCanvas::kMenuH, menu_rgba_.data());
                 float mx = (static_cast<float>(width_) - OverlayUiCanvas::kMenuW) * 0.5f;
                 float my = (static_cast<float>(height_) - OverlayUiCanvas::kMenuH) * 0.5f;
                 draw_native_quad(mx, my, mx + OverlayUiCanvas::kMenuW, my + OverlayUiCanvas::kMenuH,
                                  0.0f, 0.0f, 1.0f, 1.0f, kOverlayMenuKey_, true);
+            }
+            if (disp_cfg_.overlay.confirm_open) {
+                OverlayUiCanvas::render_confirm(disp_cfg_.overlay, confirm_rgba_);
+                upload_texture(kOverlayConfirmKey_, OverlayUiCanvas::kConfirmW, OverlayUiCanvas::kConfirmH, confirm_rgba_.data());
+                float cx = (static_cast<float>(width_) - OverlayUiCanvas::kConfirmW) * 0.5f;
+                float cy = (static_cast<float>(height_) - OverlayUiCanvas::kConfirmH) * 0.5f;
+                draw_native_quad(cx, cy, cx + OverlayUiCanvas::kConfirmW, cy + OverlayUiCanvas::kConfirmH,
+                                 0.0f, 0.0f, 1.0f, 1.0f, kOverlayConfirmKey_, true);
             }
             if (disp_cfg_.overlay.toast_frames > 0 && !disp_cfg_.overlay.toast_text.empty()) {
                 OverlayUiCanvas::render_toast(disp_cfg_.overlay.toast_text, toast_rgba_);
@@ -184,9 +202,11 @@ public:
     bool pump_events() override { return true; }
 
 private:
-    static constexpr uint64_t kWallpaperTexKey_ = 0xBEEF000000000010ull;
-    static constexpr uint64_t kOverlayMenuKey_  = 0xBEEF000000000011ull;
-    static constexpr uint64_t kOverlayToastKey_ = 0xBEEF000000000012ull;
+    static constexpr uint64_t kWallpaperTexKey_   = 0xBEEF000000000010ull;
+    static constexpr uint64_t kOverlayMenuKey_    = 0xBEEF000000000011ull;
+    static constexpr uint64_t kOverlayToastKey_   = 0xBEEF000000000012ull;
+    static constexpr uint64_t kOverlayConfirmKey_ = 0xBEEF000000000013ull;
+    static constexpr uint64_t kOverlayChartKey_   = 0xBEEF000000000014ull;
 
     int width_ = 640;
     int height_ = 448;
@@ -202,6 +222,8 @@ private:
     AppConfig app_cfg_{};
     bool has_wallpaper_ = false;
     std::vector<uint32_t> menu_rgba_;
+    std::vector<uint32_t> confirm_rgba_;
+    std::vector<uint32_t> chart_rgba_;
     std::vector<uint32_t> toast_rgba_;
     std::vector<uint8_t> color_;
     std::vector<uint8_t> presented_color_;

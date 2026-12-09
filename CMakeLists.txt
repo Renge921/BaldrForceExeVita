@@ -41,6 +41,8 @@ set(BFE_RUNTIME_SOURCES
     runtime/src/memory.cpp
     runtime/src/disc_fs.cpp
     runtime/src/app_config.cpp
+    runtime/src/weapon_chart.cpp
+    runtime/src/adv_rewind.cpp
     runtime/src/recomp_runtime.cpp
     runtime/src/hle_syscalls.cpp
     runtime/src/hle_mc.cpp
@@ -55,6 +57,7 @@ set(BFE_RUNTIME_SOURCES
     runtime/gs/gs_state.cpp
     runtime/vu/vif1_vu1.cpp
     runtime/renderer/png_writer.cpp
+    runtime/renderer/gotf_font.cpp
     runtime/renderer/overlay_ui.cpp
     runtime/renderer/sw_renderer.cpp
     runtime/renderer/gl_renderer.cpp

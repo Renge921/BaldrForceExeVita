@@ -438,3 +438,70 @@
     - **`GxmFramePacket::cmds` の肥大化ガード (`runtime/vita/gxm_renderer.cpp`)**: `end_frame()` での次パケット初期化時に `cmds.capacity() > 4096u` であれば解放して `reserve(1024u)` へ戻すガードを追加。
   - **検証結果**:
     - `./scripts/build-linux.sh` にて全単体テスト (`cpu_tests`) PASS (`0.34 sec`)、および `./scripts/build-vita.sh` にて `build/vita/baldrforce-vita.vpk` の再ビルド成功を確認。
+- **ADV パート機能追加（×ボタン巻き戻し・Lボタンバックログ開閉・□ボタンバックログジャンプ＋確認ダイアログ）**:
+  - **ゲーム内部構造の解析 (`SLPM_659.04`)**:
+    - バックログ UI クラス (`*(0x002e2914)`, vtable `0x003a6dc8`, `func_00165890`) にて総件数が `+1092`、選択中行オブジェクトが `+1072`、選択中行インデックスが `*(+1072) + 28` (`0`=最新 〜 `count-1`=最古、`256`=「戻る」ボタン) であり、バックログ画面内で `□` および `L1` が未使用であることを特定。
+    - ゲーム本体のインメモリ・スナップショットスロット `998`（`func_00183308` でシリアライズされる `0x00560450` 10,136 B ＋ スクリプト変数 `0x002f3e70 -> 0x00562be8` 51,124 B ＋ バトル/ステータス `0x0025a088 -> 0x0056f3a0` 10,668 B = 計 71,928 B）および正規復元関数 `func_0013b7b8(998)`・セリフ追加関数 `func_0013ae90`・バックログ全クリア関数 `func_0013af58` / `func_0013b150` を特定。
+  - **実装内容**:
+    - **スナップショット履歴管理 (`runtime/include/adv_rewind.h`, `runtime/src/adv_rewind.cpp`, `CMakeLists.txt`)**: `AdvRewindManager`（最大 100 件リングバッファ ≒ 約 7 MiB）を実装。`0x0013ae90` フックでフレーム境界での遅延スナップショット取得 (`schedule_capture` / `flush_pending_capture`) を行い、`0x0013af58` / `0x0013b150` フックおよびバトル遷移で安全に履歴クリア。復元時はバックログ UI (`0x002e2914`)・選択肢 UI (`0x002e2910`)・トランジション (`0x002e2904`) を `vtable[+20]`/`[+40]` で正規クローズした上でスロット `998` へ展開して `func_0013b7b8(998)` を呼び出し、復元先までのバックログ履歴を再構築して連続巻き戻し・再ジャンプに対応。
+    - **ジャンプ確認ダイアログ UI (`runtime/include/app_config.h`, `runtime/src/app_config.cpp`, `runtime/renderer/overlay_ui.h/.cpp`, `sw_renderer.cpp`, `gl_renderer.cpp`, `gxm_renderer.cpp`)**: 十字キーで `OK` / `CANCEL` を選択し `○` で確定・`×` でキャンセルする確認ダイアログ (`OverlayUiCanvas::render_confirm`) を全 3 レンダラ共通で実装。
+    - **ボタン入力連携 (`runtime/src/hle_ps2sdk.cpp`)**: 通常 ADV 中の `×`（オート/スキップ解除＋1 行巻き戻し）、選択肢表示中の `×`（1 行巻き戻し、`L` は無効）、通常 ADV 中の `L1`（ネイティブバックログ直接起動）、バックログ表示中の `L1`（トグル閉じ）および `□`（選択中シーンへのジャンプ確認ダイアログ起動）を実装。復元遷移 (`main_st == 8 / 9`) 中の 16:9 継続と入力ガードも追加。
+  - **検証結果**:
+    - `tests/cpu_tests.cpp` に `adv_rewind_and_backlog_jump`（リングバッファ上限・選択インデックス取得・選択肢検出・スロット `998` 復元＆バックログ再構築・確認ダイアログ操作＆描画・`main_st == 8/9` 継続）を追加し、`./scripts/translate.sh` → `./scripts/build-linux.sh` にて全 25 スイート PASS。
+    - Linux 実ゲーム 960×544 PNG キャプチャにて、`×` 巻き戻し・`L` バックログ開閉・`□` 確認ダイアログ表示・`○` バックログジャンプ（該当セリフ＋ボイス再生＋バックログ件数完全一致）を視覚確認済み。
+    - `./scripts/build-vita.sh` にて `build/vita/baldrforce-vita.vpk` の再ビルド成功を確認。
+- **ADV ボイス継続再生機能（次のボイスが再生されるまで継続）＆オーバーレイメニュー設定対応**:
+  - **ゲーム内部構造の解析 (`SLPM_659.04`)**:
+    - キャラボイス専用 ADXT ハンドル `*(0x002590E8)` の制御経路を解析し、外部向けボイス停止関数 `func_0011c3f8`（→ `func_00111608` → `func_00111350` → `ADXT_Stop` ＋ `*(uint16_t*)0x00515B60 = 0`）の全 5 箇所の呼び出し元を特定：
+      - メッセージウィンドウのテキスト送り・クリア: `0x0018550c` (`func_001854b8`), `0x00185584` (`func_00185530`), `0x00186810` (`func_001867e0`)
+      - シーン終了・ロード・タイトル戻り・バトル遷移: `0x00138be0`
+      - バックログ画面クローズ: `0x00166274`
+    - 次のボイスが開始される際は `func_00111480`（先頭で直接 `func_00111350` / `ADXT_Stop` 実行）および `func_001115a0`（`ADXT_StartMem`）を経由して確実に新ボイスへ切り替わり、再生終了時は `func_00111640` が `ADXT_GetStat == 5 (PLAYEND)` を検知して `*(uint16_t*)0x00515B60` を自動で `0` に戻すことを確認。
+  - **実装内容**:
+    - **設定永続化・オーバーレイメニュー (`runtime/include/app_config.h`, `runtime/src/app_config.cpp`, `runtime/renderer/overlay_ui.h/.cpp`, `runtime/vita/gxm_renderer.cpp`)**: `AppConfig::voice_continue`（デフォルト `false`, `config.ini` キー `voice_continue=0|1`）を追加。オーバーレイ設定メニュー（`L + R + SELECT`）を 5 項目（`kMenuH = 276`）に拡張し、`VOICE CONTINUE`（`< ON >` / `< OFF >`）の切替・トースト通知・`GxmRenderer` キャッシュキー反映を実装。
+    - **ボイス停止抑止 HLE (`runtime/include/hle.h`, `runtime/src/hle_ps2sdk.cpp`)**: `0x0011c3f8` (`hle_adv_stop_voice`) をフックし、`voice_continue == true` かつ呼び出し元 `$ra` がメッセージウィンドウのテキスト送り・クリア（`0x0018550c` / `0x00185584` / `0x00186810`）のときのみボイス停止を抑止。シーン終了 (`0x00138be0`)・バックログ閉じ (`0x00166274`)・次のボイス再生時は通常通り停止・切替を実行。
+  - **検証結果**:
+    - `tests/cpu_tests.cpp` の `app_config_and_ui_controller` に `voice_continue` の永続化・オーバーレイメニュー操作検証を追加し、新規 `adv_voice_continue`（全呼び出し元判定・ON 時のテキスト送り継続・次ボイス切替・シーン終了/バックログ閉じ停止・OFF 時の通常停止）を追加。
+    - `./scripts/translate.sh`（`0x0011c3f8` への HLE ガード注入確認）→ `./scripts/build-linux.sh`（`cpu_tests` 全 **26 / 26 スイート PASS**, `0.39 sec`）→ `./scripts/build-vita.sh`（`build/vita/baldrforce-vita.vpk`, 4.6M 再ビルド成功）を確認済み。
+- **ADV 立ち絵表情変化時の顔パーツ境界線解消 ＆ バトル背景移動時ちらつき・ブロックノイズ解消**:
+  - **原因特定**:
+    1. **ADV 立ち絵・顔パーツの四角い境界線 (`SLPM_659.04`: `func_0017e670` / `func_00187b38`, `runtime/vita/gxm_renderer.cpp`)**:
+       - 立ち絵本体および顔パーツ (`func_00187b38`) は 2 パス合成（パス 1: `PSMT4HH` マスク、`rgba=(0,0,0,127)`、`ALPHA_1(a=0,b=1,c=0,d=1)` で背景を `(1-As)` 倍し `fb.a = As` 書込 → パス 2: `PSMT8H` カラー、`rgba=(127,127,127,127)`、**`ALPHA_1(a=0,b=2,c=1,d=1)` = `Cs * DST_ALPHA + Cd`**）で描画されている。
+       - しかし `GxmRenderer::select_fragment_program()` は `blend.c == 1` (`DST_ALPHA`) を区別せず `SRC_ALPHA` 加算 (`add_bi`) を使っていたため、マスク外の顔パーツ矩形余白まで加算されて四角い枠が出現していた（`can_merge` も `blend.a/c` 未比較）。
+       - さらに全テクスチャで PS2 側が `CLAMP_1 = 0x5` (`WMS=CLAMP, WMT=CLAMP`) を指定し、立ち絵・顔パーツの UV が `(0.009, 0.006)–(1.006, 1.003)` と `1.0` を超えるにもかかわらず、`GxmRenderer::upload_texture_gxm()` に `SCE_GXM_TEXTURE_ADDR_CLAMP` が未設定（デフォルト `REPEAT`）だったため、端で反対側テクセルがバイリニア補間され四角い線が生じていた。
+    2. **バトル移動時の背景ちらつき（線・ブロックノイズ） (`runtime/vita/gxm_renderer.cpp`, `runtime/src/hle_battle_wide.cpp`)**:
+       - バトル背景床マップ (`hle_battle_draw_map` @ `0x001c2038`) は 128×128 タイルを敷き詰め、カメラ移動時に画面上下左右の端タイルが毎フレーム動的に分割・結合されて UV とサイズが変化する。
+       - 30Hz→60fps 中間フレーム生成 (`GxmRenderer::build_interpolated_verts()`) がクアッド単位で UV 完全一致マッチングを行っていたため、中央タイルのみ補間移動して端タイル・新登場タイルが動かず、30Hz 周期でタイル間に隙間（線）と重なり（ブロックノイズ）が発生していた。加えて GXM の `REPEAT` モードにより 128×128 タイル境界でも線が出ていた。
+  - **実装内容**:
+    - **GXM / GL の `DST_ALPHA` ブレンド対応 ＆ `CLAMP` 統一 (`runtime/vita/gxm_renderer.cpp`, `runtime/renderer/gl_renderer.cpp`)**: `GxmRenderer` に 4 番目の事前パッチ済みブレンドモード `dst_alpha_add_bi` (`SCE_GXM_BLEND_FACTOR_DST_ALPHA`, `SCE_GXM_BLEND_FACTOR_ONE`) を追加し、`blend.b == 2 && blend.d == 1 && blend.c == 1` で選択するよう修正（`can_merge` の `blend.a/b/c/d` 比較も修正）。`upload_texture_gxm()` に U/V 両方の `SCE_GXM_TEXTURE_ADDR_CLAMP` を設定。`GlRenderer::set_blend()` も `glBlendFuncSeparate` で 3 ブレンドモードに統一。
+    - **バトル背景床タイルの統一カメラ差分 60fps 補間 (`runtime/include/app_config.h`, `runtime/include/hle.h`, `runtime/src/hle_battle_wide.cpp`, `runtime/src/hle_ps2sdk.cpp`, `runtime/gs/gs_state.cpp`, `runtime/renderer/display_transform.h`, `runtime/vita/gxm_renderer.cpp`)**: `hle_battle_draw_map` から毎フレームのワールドカメラ座標（揺れオフセット込み）を `DisplayConfig` 経由で `GxmFramePacket` へ連携し、床タイル描画ループのみ `+512.0f` Z タグ（`GsVertex::z = -2.0f`, 立ち絵 `-1.0f` と分離）を付与。`GxmRenderer::build_interpolated_verts()` では床タイル群 (`is_battle_bg`) を個別 UV マッチングから除外し、前フレーム背景を `(alpha * bg_dx, alpha * bg_dy)`・現フレーム背景を `(-(1 - alpha) * bg_dx, -(1 - alpha) * bg_dy)` シフトして重ねることで、端タイル分割時も隙間・ブロックノイズゼロの滑らかな 60fps 背景スクロールを実現。
+  - **検証結果**:
+    - `tests/cpu_tests.cpp` に `adv_face_dst_alpha_and_battle_bg_tag`（2 パス `DST_ALPHA` 合成の余白漏れゼロ検証・バトル背景 `-2.0f` と立ち絵 `-1.0f` のタグ分離検証）を追加し、`./scripts/build-linux.sh` にて全 **27 / 27 スイート PASS** (`0.37 sec`)、Linux 実ゲーム 5,000 フレーム回帰 (`Draws=1,442,409 / Tris=1,491,926 / flush=0`) を通過。
+    - `./scripts/build-vita.sh` にて `build/vita/baldrforce-vita.vpk` (4.6M) の再ビルド成功を確認済み。
+- **オーバーレイメニュー「兵装開発チャート」機能の実装（日本語ツリービュー・接続線・残使用回数表示）**:
+  - **ゲーム内部構造の解析 (`SLPM_659.04`, `ALLPAC.MRG`, `GOTF.MRG`)**:
+    - 兵装開発条件判定関数 `func_001d7054` および静的開発テーブル **`0x003BC2A0`**（全 63 兵装 × 最大 3 条件 `{ int32_t prereq_id, int32_t req_base }`、実判定は `state >= 5` かつ `usage_count >= req_base + 25`）を特定。
+    - 実行時メモリ上の兵装状態配列 **`0x0025A194 + id * 72`**（`+0`: 状態 `1`=未解放/`2`=開発可能/`5`=所持済、`+1`: レベル `0..2`、`+8`: 累計使用回数）および開発中兵装 ID (`*(0x00299CD8) + 10076 == id * 3`) を特定。
+    - `ALLPAC.HED` のセクタ配置式 (`((off >> 28) << 16) | (off & 0xFFFF)`) と `TOORU.WAZ` (`func_001e07a0`) の可変長レコード構造を特定し、全 63 兵装の Shift-JIS 名・近接/射撃区分 (`hdr[41]`)・消費ヒートを実行時取得。
+    - `GOTF.MRG` エントリ 14 (`512×512`) / 15 (`256×256`) の `mrgd00` + `MZX0` 圧縮 4bpp テクスチャ＋16 色 CLUT パレット（黒縁取り＋アンチエイリアス本体）および `0x003B31B0` (`*(0x002E50E0)`) の 1,292 文字 Shift-JIS テーブル (`func_00163228`) を特定。
+  - **実装内容**:
+    - **実行時日本語フォント (`runtime/renderer/gotf_font.{h,cpp}`)**: `MZX0` デコーダと `GOTF.MRG` 小フォント（半角 `10×15`・全角 `15×15`・CLUT 縁取り付きアルファ合成）を実装（著作権データのリポジトリ同梱なし）。
+    - **兵装開発チャートデータ・レイアウト管理 (`runtime/include/weapon_chart.h`, `runtime/src/weapon_chart.cpp`)**: 63 兵装の静的開発ツリー・逆引き開発先リスト・トポロジカル＆重心法 DAG 2D レイアウト（`全体`/`近接`/`射撃` タブ、他カテゴリ開発元の参照ノード対応）・ライブ EE メモリ進捗スナップショット・十字キー空間ナビゲーションを実装。
+    - **オーバーレイメニュー連携・日本語ツリー描画 (`runtime/include/app_config.h`, `runtime/src/app_config.cpp`, `runtime/renderer/overlay_ui.{h,cpp}`)**: オーバーレイ設定メニュー (`L1 + R1 + SELECT`) を 6 項目 (`WEAPON DEV CHART` 追加) に拡張。`920×504` フル画面級チャートにて、開発元→開発先を矢印付き直交線で接続（選択ノードの入力線を達成=緑/未達=オレンジ・出力線をシアンで太線ハイライト）、各ノードに状態・使用回数/残回数を表示し、下部詳細パネルに開発元ごとの `現在/必要回 (あと〇回)` および開発先一覧を表示。
+    - **全レンダラ・HLE 統合 (`runtime/renderer/sw_renderer.cpp`, `gl_renderer.cpp`, `runtime/vita/gxm_renderer.cpp`, `runtime/src/hle_ps2sdk.cpp`, `runtime/src/main.cpp`, `CMakeLists.txt`)**: `GxmRenderer` ではハッシュキャッシュにより変更フレームのみ再描画＆閉じ時にステージングバッファを即解放。
+  - **検証結果**:
+    - `tests/cpu_tests.cpp` の `app_config_and_ui_controller` を 6 項目メニュー＋チャート開閉・タブ切替検証へ更新し、新規 `weapon_dev_chart_and_gotf_font`（合成 DAG 検証＋実ディスク `GOTF.MRG`/`TOORU.WAZ`/`SLPM_659.04` 読み込み＆プレビュー PNG 生成）を追加。
+    - `./scripts/build-linux.sh` および `./build/linux-x86_64/cpu_tests` にて全 **28 / 28 スイート PASS**、`logs/weapon_chart_preview.png` にて日本語フォント・接続線・残回数表示・詳細パネルの正常描画を視覚確認済み。
+    - `./scripts/build-vita.sh` にて `build/vita/baldrforce-vita.vpk` (4.7M) のビルド成功を確認済み。
+- **ADV 巻き戻し／バックログジャンプ後のウィンドウ非表示 (`□` / `VIEW SCREEN` / 下スワイプ) 不具合修正**:
+  - **原因特定**:
+    - `AdvRewindManager::restore_by_backlog_index()` (`runtime/src/adv_rewind.cpp`) が通常のメニューロード (`L_0013c010`) と異なり `func_001398b0()` による既存シーンオブジェクト破棄を行わずに直接 `func_0013b7b8(998)` を呼んでいたため、既存の `CMessageWindow` (`0x002df8e0[0..15]`)・`CMessageBox` (`0x002df920[0..15]`)・`CMiniCharWindow` (`0x002e28b0[0..15]`)・`CMessageCursor` (`0x002df960`) がシーンマネージャに破棄されず残存したまま `main_st == 9` (`L_0013c144`) で新規インスタンスが生成され配列が上書きされていた。
+    - その結果、巻き戻しまたはバックログジャンプを 1 回でも実行すると古い `CMessageWindow` が幽霊オブジェクトとして生き残り、`□` ボタン／START メニュー「画面を見る」／下スワイプで `func_0015dfb0` (`Hide`) を呼んでも新しい枠とテキストしか消えず、幽霊枠が残り続けた上に ADV 16:9 モードの `SceneMode::AdvHideWindow` 判定で 1.5 倍拡大されて画面に残る症状を引き起こしていた。
+    - 加えて `detect_game_scene()` (`runtime/src/hle_ps2sdk.cpp`) が `menu_st == 4` になった直後から即座に `SceneMode::AdvHideWindow` へ切り替えていたため、非表示アニメーション中の 8 フレーム (`CMessageWindow+60 == 4`) の間も消えゆく枠が一瞬 16:9 拡大されていた。
+  - **修正内容**:
+    - **既存メッセージウィンドウ系の正規破棄 (`runtime/include/adv_rewind.h`, `runtime/src/adv_rewind.cpp`)**: `adv_addr` に `kMsgWinArray` / `kMsgBoxArray` / `kMsgCursorPtr` / `kMiniCharArray` を追加し、`restore_by_backlog_index()` で `func_0013b7b8(998)` を呼ぶ前に既存インスタンスの `vtable[+20]`（`CMessageWindow` は続けて `vtable[+40]` `func_0015fce8` も実行）を呼んでシーンマネージャから確実に破棄・配列を 0 クリアするよう修正。
+    - **`AdvHideWindow` 遷移タイミング補正 (`runtime/src/hle_ps2sdk.cpp`)**: `detect_game_scene()` で `menu_st == 4` のとき、`kMsgWinArray[0..15]` に非表示アニメーション中 (`*(win_obj + 60) == 4`) のウィンドウが存在する間は `SceneMode::AdvNormal` を維持し、縮小完了 (`state == 5`) 後に `SceneMode::AdvHideWindow` へ遷移するよう修正。
+  - **検証結果**:
+    - Linux 実ゲーム（16:9 モード＋`×` 巻き戻し後に `□` ボタン押下）の PNG キャプチャにて、修正前は幽霊枠が拡大残存していた症状が、修正後は枠・テキストとも完全に非表示となり背景のみ 16:9 表示されることを視覚確認。
+    - `tests/cpu_tests.cpp` の `adv_rewind_and_backlog_jump` に、復元時のメッセージウィンドウ 4 種破棄・0 クリア検証および `AdvHideWindow` アニメーション待機検証を追加。
+    - `./scripts/build-linux.sh` にて全 `cpu_tests` PASS (`0.42 sec`)、`./scripts/build-vita.sh` にて `build/vita/baldrforce-vita.vpk` (4.7M) の再ビルド成功を確認済み。

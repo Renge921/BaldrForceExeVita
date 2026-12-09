@@ -75,6 +75,8 @@ bool AppConfig::load(const std::string& path) {
             battle_widescreen = parse_bool(val, battle_widescreen);
         } else if (key == "wallpaper_enabled") {
             wallpaper_enabled = parse_bool(val, wallpaper_enabled);
+        } else if (key == "voice_continue") {
+            voice_continue = parse_bool(val, voice_continue);
         } else if (key == "wallpaper_path") {
             if (!val.empty()) wallpaper_path = val;
         }
@@ -89,6 +91,7 @@ bool AppConfig::save(const std::string& path) const {
     oss << "touch_enabled=" << (touch_enabled ? 1 : 0) << "\n";
     oss << "battle_widescreen=" << (battle_widescreen ? 1 : 0) << "\n";
     oss << "wallpaper_enabled=" << (wallpaper_enabled ? 1 : 0) << "\n";
+    oss << "voice_continue=" << (voice_continue ? 1 : 0) << "\n";
     if (!wallpaper_path.empty()) {
         oss << "wallpaper_path=" << wallpaper_path << "\n";
     }
@@ -119,12 +122,13 @@ void AppUiController::init(const std::string& config_path, const std::string& de
     cfg_.wallpaper_path = default_wallpaper_path;
     if (!config_path_.empty()) {
         if (cfg_.load(config_path_)) {
-            std::printf("[CFG] Loaded config from %s (adv=%s, battle_wide=%d, touch=%d, wp=%d)\n",
+            std::printf("[CFG] Loaded config from %s (adv=%s, battle_wide=%d, touch=%d, wp=%d, voice_cont=%d)\n",
                         config_path_.c_str(),
                         cfg_.adv_display_mode == AdvDisplayMode::WIDE_16_9 ? "16:9" : "4:3",
                         cfg_.battle_widescreen ? 1 : 0,
                         cfg_.touch_enabled ? 1 : 0,
-                        cfg_.wallpaper_enabled ? 1 : 0);
+                        cfg_.wallpaper_enabled ? 1 : 0,
+                        cfg_.voice_continue ? 1 : 0);
         }
     }
     if (cfg_.wallpaper_path.empty()) {
@@ -184,6 +188,49 @@ void AppUiController::show_toast(const std::string& text, int frames) {
     disp_.overlay.toast_frames = std::max(1, frames);
 }
 
+void AppUiController::open_jump_confirm(int backlog_idx) {
+    disp_.overlay.confirm_open = true;
+    disp_.overlay.confirm_cursor = 0; // Default to OK
+    disp_.overlay.confirm_backlog_idx = backlog_idx;
+    disp_.overlay.confirm_title = "BACKLOG JUMP";
+    disp_.overlay.confirm_msg = "JUMP TO THIS SCENE?";
+    confirm_result_ = ConfirmResult::None;
+    confirmed_backlog_idx_ = -1;
+}
+
+void AppUiController::close_confirm() {
+    disp_.overlay.confirm_open = false;
+    disp_.overlay.confirm_backlog_idx = -1;
+}
+
+ConfirmResult AppUiController::consume_confirm_result(int* out_backlog_idx) {
+    ConfirmResult r = confirm_result_;
+    if (out_backlog_idx) {
+        *out_backlog_idx = confirmed_backlog_idx_;
+    }
+    confirm_result_ = ConfirmResult::None;
+    confirmed_backlog_idx_ = -1;
+    return r;
+}
+
+void AppUiController::open_weapon_chart() {
+    disp_.overlay.chart_open = true;
+    disp_.overlay.chart_selected_id = global_weapon_chart_data().clamp_selection(
+        static_cast<WeaponChartTab>(disp_.overlay.chart_tab), disp_.overlay.chart_selected_id);
+    chart_repeat_dir_ = 0;
+    chart_repeat_frames_ = 0;
+}
+
+void AppUiController::close_weapon_chart() {
+    disp_.overlay.chart_open = false;
+    chart_repeat_dir_ = 0;
+    chart_repeat_frames_ = 0;
+}
+
+void AppUiController::set_weapon_chart_snapshot(const WeaponChartSnapshot& snap) {
+    disp_.overlay.chart_snapshot = snap;
+}
+
 void AppUiController::set_adv_scroll_y(float y) {
     disp_.adv_scroll_y = std::clamp(y, -1.0f, 1.0f);
 }
@@ -206,21 +253,97 @@ uint16_t AppUiController::process_pad_input(uint16_t raw_buttons) {
     if ((raw_buttons & kMenuCombo) == kMenuCombo) {
         if (!combo_latch_) {
             combo_latch_ = true;
-            disp_.overlay.open = !disp_.overlay.open;
+            if (disp_.overlay.chart_open) {
+                close_weapon_chart();
+                disp_.overlay.open = false;
+                save_config();
+            } else {
+                disp_.overlay.open = !disp_.overlay.open;
+                if (!disp_.overlay.open) {
+                    save_config();
+                }
+            }
             select_hold_frames_ = 0;
             select_hold_fired_ = true;
-            if (!disp_.overlay.open) {
-                save_config();
-            }
         }
         return 0; // Suppress combo from reaching the game
     } else {
         combo_latch_ = false;
     }
 
-    // 2. While overlay menu is open, consume all controller input for menu navigation
+    // 1b. While weapon development chart is open, consume all controller input for tree navigation
+    if (disp_.overlay.chart_open) {
+        auto& chart = global_weapon_chart_data();
+        const auto tab = static_cast<WeaponChartTab>(disp_.overlay.chart_tab);
+
+        // Tab switching: L1 (prev) / R1 (next)
+        if (newly_pressed & PS2_BTN_L1) {
+            disp_.overlay.chart_tab = (disp_.overlay.chart_tab + 2) % 3;
+            disp_.overlay.chart_selected_id = chart.clamp_selection(
+                static_cast<WeaponChartTab>(disp_.overlay.chart_tab), disp_.overlay.chart_selected_id);
+        } else if (newly_pressed & PS2_BTN_R1) {
+            disp_.overlay.chart_tab = (disp_.overlay.chart_tab + 1) % 3;
+            disp_.overlay.chart_selected_id = chart.clamp_selection(
+                static_cast<WeaponChartTab>(disp_.overlay.chart_tab), disp_.overlay.chart_selected_id);
+        }
+
+        // D-Pad navigation with key-repeat (initial delay 18 frames, repeat every 4 frames)
+        const uint16_t dir_mask = raw_buttons & (PS2_BTN_UP | PS2_BTN_DOWN | PS2_BTN_LEFT | PS2_BTN_RIGHT);
+        uint16_t fire_dir = newly_pressed & (PS2_BTN_UP | PS2_BTN_DOWN | PS2_BTN_LEFT | PS2_BTN_RIGHT);
+        if (dir_mask != 0 && dir_mask == chart_repeat_dir_) {
+            ++chart_repeat_frames_;
+            if (chart_repeat_frames_ >= 18 && ((chart_repeat_frames_ - 18) % 4) == 0) {
+                fire_dir = dir_mask;
+            }
+        } else {
+            chart_repeat_dir_ = dir_mask;
+            chart_repeat_frames_ = 0;
+        }
+
+        if (fire_dir & PS2_BTN_UP) {
+            disp_.overlay.chart_selected_id = chart.navigate(tab, disp_.overlay.chart_selected_id, 0, -1);
+        } else if (fire_dir & PS2_BTN_DOWN) {
+            disp_.overlay.chart_selected_id = chart.navigate(tab, disp_.overlay.chart_selected_id, 0, 1);
+        } else if (fire_dir & PS2_BTN_LEFT) {
+            disp_.overlay.chart_selected_id = chart.navigate(tab, disp_.overlay.chart_selected_id, -1, 0);
+        } else if (fire_dir & PS2_BTN_RIGHT) {
+            disp_.overlay.chart_selected_id = chart.navigate(tab, disp_.overlay.chart_selected_id, 1, 0);
+        }
+
+        // Close chart back to overlay settings menu on CROSS or START
+        if (newly_pressed & (PS2_BTN_CROSS | PS2_BTN_START)) {
+            close_weapon_chart();
+        }
+        return 0;
+    }
+
+    // 2. While confirmation dialog is open, consume all controller input for OK / CANCEL selection
+    if (disp_.overlay.confirm_open) {
+        if (newly_pressed & (PS2_BTN_LEFT | PS2_BTN_RIGHT | PS2_BTN_UP | PS2_BTN_DOWN)) {
+            disp_.overlay.confirm_cursor = (disp_.overlay.confirm_cursor == 0) ? 1 : 0;
+        }
+        if (newly_pressed & PS2_BTN_CIRCLE) {
+            if (disp_.overlay.confirm_cursor == 0) {
+                confirmed_backlog_idx_ = disp_.overlay.confirm_backlog_idx;
+                confirm_result_ = ConfirmResult::Confirmed;
+            } else {
+                confirmed_backlog_idx_ = -1;
+                confirm_result_ = ConfirmResult::Cancelled;
+            }
+            disp_.overlay.confirm_open = false;
+            disp_.overlay.confirm_backlog_idx = -1;
+        } else if (newly_pressed & (PS2_BTN_CROSS | PS2_BTN_START)) {
+            confirmed_backlog_idx_ = -1;
+            confirm_result_ = ConfirmResult::Cancelled;
+            disp_.overlay.confirm_open = false;
+            disp_.overlay.confirm_backlog_idx = -1;
+        }
+        return 0;
+    }
+
+    // 2b. While overlay menu is open, consume all controller input for menu navigation
     if (disp_.overlay.open) {
-        constexpr int kMenuItems = 4;
+        constexpr int kMenuItems = 6;
         if (newly_pressed & PS2_BTN_UP) {
             disp_.overlay.cursor = (disp_.overlay.cursor + kMenuItems - 1) % kMenuItems;
         }
@@ -244,7 +367,17 @@ uint16_t AppUiController::process_pad_input(uint16_t raw_buttons) {
                     save_config();
                     show_toast(cfg_.wallpaper_enabled ? "4:3 WALLPAPER: ON" : "4:3 WALLPAPER: OFF");
                     break;
-                case 3: // Close
+                case 3: // Voice Continue (keep voice playing until next voice)
+                    cfg_.voice_continue = !cfg_.voice_continue;
+                    save_config();
+                    show_toast(cfg_.voice_continue ? "VOICE CONTINUE: ON" : "VOICE CONTINUE: OFF");
+                    break;
+                case 4: // Weapon Development Chart
+                    if (newly_pressed & PS2_BTN_CIRCLE) {
+                        open_weapon_chart();
+                    }
+                    break;
+                case 5: // Close
                     if (newly_pressed & PS2_BTN_CIRCLE) {
                         disp_.overlay.open = false;
                         save_config();

@@ -1,5 +1,7 @@
 #include "hle.h"
 #include "app_config.h"
+#include "weapon_chart.h"
+#include "adv_rewind.h"
 #include "disc_fs.h"
 #include "gs_state.h"
 #include "vif1_vu1.h"
@@ -699,6 +701,11 @@ bool g_event_battle_active = false;
 int  g_event_battle_miss_frames = 0;
 bool g_frame_disp_synced = false;
 
+AdvRewindManager g_adv_rewind;
+uint16_t         g_prev_adv_raw_buttons = 0;
+int              g_backlog_close_pulse_frames = 0;
+bool             g_suppress_cross_until_release = false;
+
 bool is_adv_story_anchor_sub(uint32_t sub_st) {
     // States that only occur inside active ADV story progression (never on title/logos):
     //   2: text input wait, 4/5: message window open/close, 6/7/8: stand/CG anim/clear,
@@ -726,6 +733,10 @@ void reset_scene_detector_state() {
     g_event_battle_active = false;
     g_event_battle_miss_frames = 0;
     g_frame_disp_synced = false;
+    g_adv_rewind.clear();
+    g_prev_adv_raw_buttons = 0;
+    g_backlog_close_pulse_frames = 0;
+    g_suppress_cross_until_release = false;
 }
 
 bool hle_is_event_battle_active() {
@@ -746,6 +757,7 @@ void detect_game_scene(EeMemory* mem, SceneMode& out_mode, bool& out_backlog) {
         // result / equipment screens that run under main_st==0, sub_st==1) stay 4:3 (SceneMode::Other)
         // until the next ADV dialogue anchor (sub_st==2/4/5/6/7/8) resumes 16:9.
         g_in_adv_story = false;
+        g_adv_rewind.clear();
         out_mode = SceneMode::Battle;
         return;
     }
@@ -764,7 +776,20 @@ void detect_game_scene(EeMemory* mem, SceneMode& out_mode, bool& out_backlog) {
     int16_t menu_st = static_cast<int16_t>(mem->read16(menu_obj + 34u));
     if (menu_st == 4) {
         g_in_adv_story = true;
-        out_mode = SceneMode::AdvHideWindow;
+        // While CMessageWindow is still playing its 8-frame hide animation (state == 4),
+        // keep SceneMode::AdvNormal so the shrinking window stays 4:3 instead of briefly
+        // zooming to 16:9 before disappearing (state == 5).
+        bool hiding_anim_active = false;
+        for (uint32_t i = 0; i < 16u; ++i) {
+            uint32_t win_obj = mem->read32(adv_addr::kMsgWinArray + i * 4u);
+            if (win_obj >= 0x00100000u && win_obj + 64u <= EeMemory::MAIN_RAM_SIZE) {
+                if (mem->read32(win_obj + 60u) == 4u) {
+                    hiding_anim_active = true;
+                    break;
+                }
+            }
+        }
+        out_mode = hiding_anim_active ? SceneMode::AdvNormal : SceneMode::AdvHideWindow;
         return;
     }
     if (menu_st == 7) {
@@ -799,8 +824,9 @@ void detect_game_scene(EeMemory* mem, SceneMode& out_mode, bool& out_backlog) {
         }
     } else if (main_st == 2u) {
         out_mode = SceneMode::AdvModal;
-    } else if (main_st == 4u) {
-        // Closing START menu / submenu back to ADV (~9 frames while menu fades out over ADV scene).
+    } else if (main_st == 4u || main_st == 8u || main_st == 9u) {
+        // Closing START menu / submenu back to ADV (main_st==4), or in-memory snapshot load
+        // transition (main_st==8 -> 9) during rewind / backlog jump.
         // Keep ADV 16:9 seamlessly instead of dropping to 4:3 (SceneMode::Other).
         if (sel_ptr != 0u || mod_ptr != 0u) {
             out_mode = SceneMode::AdvModal;
@@ -944,6 +970,44 @@ void hle_adv_trans_d58(CpuContext& ctx) {
     clear_adv_capture_swap_flag(ctx.mem);
 }
 
+// Wrap func_0013ae90 (push_backlog) to capture an in-memory ADV state snapshot aligned 1:1
+// with every backlog dialogue entry (max 100 entries, ~7 MiB).
+void hle_adv_push_backlog(CpuContext& ctx) {
+    static RecompFunc s_orig = nullptr;
+    if (!s_orig) s_orig = lookup_recomp_func(adv_addr::kFuncPushBacklog);
+
+    const uint32_t voice_id = ctx.u32(4);
+    const uint32_t str_ptr  = ctx.u32(5);
+    std::string text;
+    if (ctx.mem && str_ptr >= 0x00100000u && str_ptr < EeMemory::MAIN_RAM_SIZE) {
+        text = ctx.mem->read_cstr(str_ptr, 1024u);
+    }
+
+    register_hle_hook(adv_addr::kFuncPushBacklog, nullptr, "adv_push_backlog");
+    if (s_orig) s_orig(ctx);
+    register_hle_hook(adv_addr::kFuncPushBacklog, hle_adv_push_backlog, "adv_push_backlog");
+
+    g_adv_rewind.schedule_capture(voice_id, text);
+}
+
+void hle_adv_clear_backlog_1(CpuContext& ctx) {
+    static RecompFunc s_orig = nullptr;
+    if (!s_orig) s_orig = lookup_recomp_func(adv_addr::kFuncClearLog1);
+    register_hle_hook(adv_addr::kFuncClearLog1, nullptr, "adv_clear_backlog_1");
+    if (s_orig) s_orig(ctx);
+    register_hle_hook(adv_addr::kFuncClearLog1, hle_adv_clear_backlog_1, "adv_clear_backlog_1");
+    g_adv_rewind.clear();
+}
+
+void hle_adv_clear_backlog_2(CpuContext& ctx) {
+    static RecompFunc s_orig = nullptr;
+    if (!s_orig) s_orig = lookup_recomp_func(adv_addr::kFuncClearLog2);
+    register_hle_hook(adv_addr::kFuncClearLog2, nullptr, "adv_clear_backlog_2");
+    if (s_orig) s_orig(ctx);
+    register_hle_hook(adv_addr::kFuncClearLog2, hle_adv_clear_backlog_2, "adv_clear_backlog_2");
+    g_adv_rewind.clear();
+}
+
 // Safely skip pure offscreen-capture crossfade drawing (mode 1 & mode 9 in func_0014e500,
 // vtable 0x003a6428 -> L_0014e944) without suppressing the transition setup/callback lifecycle
 // in func_00139d58 (which save-data loading & menu transitions rely on).
@@ -972,16 +1036,20 @@ void hle_adv_transition_draw(CpuContext& ctx) {
 
 // Propagate the character-stand Z tag (>= 128.0f) from H3D render-queue vertices (verts[0].z)
 // through func_001042a0 / func_00104aa8 into func_001f22f0's DMA vertex packet.
+uint32_t g_emit_vtx_z_tag_bits = 0x43800000u; // 256.0f (stand) or 512.0f (battle BG)
+bool     g_battle_cam_valid = false;
+int32_t  g_battle_cam_x = 0;
+int32_t  g_battle_cam_y = 0;
+
 // func_001f22f0 reads pos[2] from dma_obj+36 (ctx.u32(4)+36), NOT from vtx_ptr+8,
-// so we temporarily set dma_obj+36 = 256.0f while func_001f22f0 writes the DMA vertex.
+// so we temporarily set dma_obj+36 = g_emit_vtx_z_tag_bits while func_001f22f0 writes the DMA vertex.
 void hle_h3d_emit_vtx(CpuContext& ctx) {
     uint32_t dma_obj = ctx.u32(4); // a0 = H3D DMA builder object; +36 = float z written to pos[2]
     uint32_t saved_z_bits = 0u;
     bool patched = false;
     if (ctx.mem && dma_obj >= 0x00001000u && dma_obj + 40u <= EeMemory::MAIN_RAM_SIZE) {
         saved_z_bits = ctx.mem->read32(dma_obj + 36u);
-        constexpr uint32_t kStandZBits = 0x43800000u; // 256.0f
-        ctx.mem->write32(dma_obj + 36u, kStandZBits);
+        ctx.mem->write32(dma_obj + 36u, g_emit_vtx_z_tag_bits);
         patched = true;
     }
     static RecompFunc s_orig = nullptr;
@@ -997,6 +1065,7 @@ void hle_h3d_emit_vtx(CpuContext& ctx) {
 template <uint32_t Addr>
 void hle_h3d_submit_quad_impl(CpuContext& ctx) {
     bool is_stand = false;
+    bool is_battle_bg = false;
     bool shifted_pause = false;
     uint32_t saved_x[4] = {};
     uint32_t vptr = ctx.u32(4); // a0 = 4 x 24-byte H3D vertices {x, y, z, u, v, rgba}
@@ -1004,11 +1073,12 @@ void hle_h3d_submit_quad_impl(CpuContext& ctx) {
         uint32_t z_bits = ctx.mem->read32(vptr + 8u);
         float z = 0.0f;
         std::memcpy(&z, &z_bits, sizeof(float));
-        is_stand = (z >= 128.0f);
+        is_battle_bg = (z >= 384.0f);
+        is_stand = (!is_battle_bg && z >= 128.0f);
 
         // Center battle PAUSE graphic (100x40 at [270..370] x [220..260] in 640x480 space)
         // onto the 848px true-widescreen center (+104.0f -> [374..474]).
-        if (Addr == 0x001042a0u && g_battle_wide_active && !is_stand) {
+        if (Addr == 0x001042a0u && g_battle_wide_active && !is_stand && !is_battle_bg) {
             float vx[4], vy[4];
             for (int i = 0; i < 4; ++i) {
                 uint32_t xb = ctx.mem->read32(vptr + static_cast<uint32_t>(i * 24));
@@ -1037,11 +1107,13 @@ void hle_h3d_submit_quad_impl(CpuContext& ctx) {
     static RecompFunc s_orig = nullptr;
     if (!s_orig) s_orig = lookup_recomp_func(Addr);
     register_hle_hook(Addr, nullptr, "h3d_submit_quad");
-    if (is_stand) {
+    const bool has_z_tag = (is_stand || is_battle_bg);
+    if (has_z_tag) {
+        g_emit_vtx_z_tag_bits = is_battle_bg ? 0x44000000u : 0x43800000u; // 512.0f vs 256.0f
         register_hle_hook(0x001f22f0u, hle_h3d_emit_vtx, "h3d_emit_vtx");
     }
     if (s_orig) s_orig(ctx);
-    if (is_stand) {
+    if (has_z_tag) {
         register_hle_hook(0x001f22f0u, nullptr, "h3d_emit_vtx");
     }
     if (shifted_pause && ctx.mem) {
@@ -1118,7 +1190,10 @@ void hle_vsync(CpuContext& ctx) {
         g_hle_cfg.ui->tick_frame();
         sync_battle_widescreen_viewport(ctx.mem, scene == SceneMode::Battle || ev_battle);
 
-        const auto& disp = g_hle_cfg.ui->display_config();
+        DisplayConfig disp = g_hle_cfg.ui->display_config();
+        disp.battle_cam_valid = g_battle_cam_valid;
+        disp.battle_cam_x = g_battle_cam_x;
+        disp.battle_cam_y = g_battle_cam_y;
         if (g_hle_cfg.vif) g_hle_cfg.vif->set_widescreen_width(disp.battle_virt_w);
         if (g_hle_cfg.gs) {
             g_hle_cfg.gs->set_widescreen_width(disp.battle_virt_w);
@@ -1130,10 +1205,53 @@ void hle_vsync(CpuContext& ctx) {
 
     hle_fire_vblank_intc(ctx);
     hle_notify_vsync(extra);
+    g_battle_cam_valid = false;
     ctx.set_s32(2, static_cast<int32_t>(g_hle_stats.vsync_count & 1u));
 }
 
 } // namespace
+
+// Game-level ADV voice stop (func_0011c3f8 -> func_00111608 -> ADXT_Stop(*(0x002590E8)) + *(0x00515B60)=0).
+// Callers in SLPM_659.04:
+//   - 0x0018550c (func_001854b8), 0x00185584 (func_00185530), 0x00186810 (func_001867e0):
+//       ADV message-window clear / text advance. When voice_continue is ON, suppress these stops so
+//       a playing voice continues across unvoiced lines until it finishes naturally or the next voice
+//       starts (func_00111480 -> func_00111350 -> ADXT_Stop, or func_001115a0 -> ADXT_StartMem).
+//   - 0x00138be0 (scene exit / load / battle / title), 0x00166274 (backlog UI close):
+//       Always stop voice normally.
+bool hle_should_suppress_adv_voice_stop(bool voice_continue, uint32_t return_addr) {
+    if (!voice_continue) return false;
+    return return_addr == 0x0018550cu ||
+           return_addr == 0x00185584u ||
+           return_addr == 0x00186810u;
+}
+
+void hle_adv_stop_voice(CpuContext& ctx) {
+    const bool voice_continue = (g_hle_cfg.ui != nullptr) && g_hle_cfg.ui->config().voice_continue;
+    if (hle_should_suppress_adv_voice_stop(voice_continue, ctx.u32(31))) {
+        ++g_hle_stats.hle_call_count;
+        return;
+    }
+
+    static RecompFunc s_orig = nullptr;
+    if (!s_orig) s_orig = lookup_recomp_func(0x0011c3f8u);
+    if (s_orig) {
+        register_hle_hook(0x0011c3f8u, nullptr, "adv_stop_voice");
+        s_orig(ctx);
+        register_hle_hook(0x0011c3f8u, hle_adv_stop_voice, "adv_stop_voice");
+        return;
+    }
+
+    // Fallback for unit-test binaries linked with empty_func_table.cpp
+    if (ctx.mem) {
+        uint32_t voice_handle = ctx.mem->read32(0x002590E8u);
+        if (g_hle_cfg.audio && voice_handle != 0u) {
+            g_hle_cfg.audio->adxt_stop(voice_handle);
+        }
+        ctx.mem->write16(0x00515B60u, 0u);
+    }
+    ++g_hle_stats.hle_call_count;
+}
 
 // Center battle "OPEN COMBAT" start banner and upper/lower scrolling text bars
 // onto the 848px true-widescreen viewport (+104px = (848 - 640) / 2).
@@ -1184,6 +1302,12 @@ void hle_notify_event_battle_map_drawn(EeMemory* mem) {
     if (g_hle_cfg.gs)  g_hle_cfg.gs->set_widescreen_width(kBattleWideVirtW);
 }
 
+void hle_set_battle_camera(int32_t cam_x, int32_t cam_y) {
+    g_battle_cam_valid = true;
+    g_battle_cam_x = cam_x;
+    g_battle_cam_y = cam_y;
+}
+
 void hle_sync_display_config_before_draw(EeMemory* mem) {
     if (g_frame_disp_synced || !mem || !g_hle_cfg.ui) return;
     g_frame_disp_synced = true;
@@ -1197,7 +1321,10 @@ void hle_sync_display_config_before_draw(EeMemory* mem) {
     g_hle_cfg.ui->set_scene_state(scene, backlog_open, ev_battle);
     sync_battle_widescreen_viewport(mem, scene == SceneMode::Battle || ev_battle);
 
-    const auto& disp = g_hle_cfg.ui->display_config();
+    DisplayConfig disp = g_hle_cfg.ui->display_config();
+    disp.battle_cam_valid = g_battle_cam_valid;
+    disp.battle_cam_x = g_battle_cam_x;
+    disp.battle_cam_y = g_battle_cam_y;
     if (g_hle_cfg.vif) g_hle_cfg.vif->set_widescreen_width(disp.battle_virt_w);
     if (g_hle_cfg.gs) {
         g_hle_cfg.gs->set_widescreen_width(disp.battle_virt_w);
@@ -1231,6 +1358,10 @@ void hle_scePadRead(CpuContext& ctx) {
     }
 
     if (port == 0 && g_hle_cfg.ui && ctx.mem) {
+        // Capture any dialogue snapshot scheduled during the previous frame's script step
+        // now that func_00160d68 and all window/save_obj fields are finalized.
+        g_adv_rewind.flush_pending_capture(ctx);
+
         SceneMode scene = SceneMode::Other;
         bool backlog_open = false;
         detect_game_scene(ctx.mem, scene, backlog_open);
@@ -1238,9 +1369,117 @@ void hle_scePadRead(CpuContext& ctx) {
             g_event_battle_active && (scene == SceneMode::AdvNormal || scene == SceneMode::AdvHideWindow);
         g_hle_cfg.ui->set_scene_state(scene, backlog_open, ev_battle);
 
-        ps.buttons = g_hle_cfg.ui->process_pad_input(ps.buttons);
+        const uint16_t raw_buttons = ps.buttons;
+        const bool was_overlay_open = g_hle_cfg.ui->is_any_overlay_open();
+        ps.buttons = g_hle_cfg.ui->process_pad_input(raw_buttons);
 
-        if (!g_hle_cfg.ui->is_menu_open() && g_hle_cfg.touch) {
+        // Keep weapon development chart snapshot synchronized with live EE RAM while chart is open
+        if (g_hle_cfg.ui->is_chart_open()) {
+            WeaponChartSnapshot snap;
+            global_weapon_chart_data().read_runtime_snapshot(ctx.mem, snap);
+            g_hle_cfg.ui->set_weapon_chart_snapshot(snap);
+        }
+
+        // Handle completion of backlog-jump confirmation dialog
+        int confirmed_jump_idx = -1;
+        ConfirmResult confirm_res = g_hle_cfg.ui->consume_confirm_result(&confirmed_jump_idx);
+        if (confirm_res == ConfirmResult::Confirmed && confirmed_jump_idx >= 0) {
+            if (g_hle_cfg.touch) g_hle_cfg.touch->cancel_skip();
+            if (g_adv_rewind.restore_by_backlog_index(ctx, confirmed_jump_idx)) {
+                g_hle_cfg.ui->show_toast("JUMPED TO SELECTED SCENE", 60);
+            } else {
+                g_hle_cfg.ui->show_toast("CANNOT JUMP TO THIS SCENE", 60);
+            }
+            ps.buttons = 0;
+            g_prev_adv_raw_buttons = raw_buttons;
+        } else if (confirm_res == ConfirmResult::Cancelled) {
+            ps.buttons = 0;
+            g_prev_adv_raw_buttons = raw_buttons;
+        } else if (was_overlay_open || g_hle_cfg.ui->is_any_overlay_open()) {
+            // Track raw buttons while overlay is open so releasing/closing doesn't false-trigger ADV shortcuts
+            g_prev_adv_raw_buttons = raw_buttons;
+        } else {
+            const uint16_t newly_pressed = static_cast<uint16_t>(raw_buttons & ~g_prev_adv_raw_buttons);
+            g_prev_adv_raw_buttons = raw_buttons;
+
+            if (!(raw_buttons & PS2_BTN_CROSS)) {
+                g_suppress_cross_until_release = false;
+            }
+
+            // Emit any active multi-frame CROSS pulse used to close backlog via L1 toggle
+            if (g_backlog_close_pulse_frames > 0) {
+                if (backlog_open) {
+                    ps.buttons |= PS2_BTN_CROSS;
+                }
+                --g_backlog_close_pulse_frames;
+            }
+
+            const bool l1_combo_held = (raw_buttons & (PS2_BTN_R1 | PS2_BTN_SELECT)) != 0;
+            const bool adv_choice = AdvRewindManager::is_adv_choice_active(ctx.mem);
+
+            if (backlog_open) {
+                // Backlog screen:
+                // - SQUARE: Open jump confirmation dialog for highlighted backlog line
+                // - L1: Close backlog (toggle behavior)
+                if (newly_pressed & PS2_BTN_SQUARE) {
+                    int sel_idx = AdvRewindManager::get_selected_backlog_index(ctx.mem);
+                    if (sel_idx >= 0) {
+                        if (g_adv_rewind.can_jump_to_backlog_index(sel_idx)) {
+                            g_hle_cfg.ui->open_jump_confirm(sel_idx);
+                        } else {
+                            g_hle_cfg.ui->show_toast("HISTORY LIMIT REACHED (MAX 100)", 60);
+                        }
+                    }
+                    ps.buttons &= static_cast<uint16_t>(~PS2_BTN_SQUARE);
+                } else if ((newly_pressed & PS2_BTN_L1) && !l1_combo_held) {
+                    ps.buttons &= static_cast<uint16_t>(~PS2_BTN_L1);
+                    ps.buttons |= PS2_BTN_CROSS;
+                    g_backlog_close_pulse_frames = 2; // 3 frames total so 30Hz game logic catches it
+                }
+            } else if (scene == SceneMode::AdvNormal && !ev_battle) {
+                const uint32_t cur_main_st = ctx.mem->read32(adv_addr::kMainState);
+                if (cur_main_st == 8u || cur_main_st == 9u) {
+                    // Wait until snapshot load transition (main_st 8 -> 9 -> 0) completes
+                    ps.buttons &= static_cast<uint16_t>(~(PS2_BTN_L1 | PS2_BTN_CROSS));
+                } else if ((newly_pressed & PS2_BTN_L1) && !l1_combo_held) {
+                    if (g_hle_cfg.touch) g_hle_cfg.touch->cancel_skip();
+                    trigger_adv_menu_item(ctx, 3); // Menu item id=3: BACK LOG
+                    ps.buttons &= static_cast<uint16_t>(~PS2_BTN_L1);
+                } else if (newly_pressed & PS2_BTN_CROSS) {
+                    if (g_hle_cfg.touch) g_hle_cfg.touch->cancel_skip();
+                    if (g_adv_rewind.can_rewind()) {
+                        g_adv_rewind.restore_by_backlog_index(ctx, 1);
+                        g_hle_cfg.ui->show_toast("REWIND", 45);
+                    } else {
+                        ctx.mem->write8(adv_addr::kSkipToggleFlag, 0u);
+                        ctx.mem->write8(adv_addr::kAutoToggleFlag, 0u);
+                        g_hle_cfg.ui->show_toast("NO PREVIOUS LINE", 45);
+                    }
+                    g_suppress_cross_until_release = true;
+                    ps.buttons &= static_cast<uint16_t>(~PS2_BTN_CROSS);
+                }
+            } else if (adv_choice && !ev_battle) {
+                // ADV choice prompt:
+                // - CROSS: Rewind to the previous dialogue line before the choice (L1 disabled)
+                if (newly_pressed & PS2_BTN_CROSS) {
+                    if (g_hle_cfg.touch) g_hle_cfg.touch->cancel_skip();
+                    int target_idx = g_adv_rewind.can_rewind() ? 1 : (g_adv_rewind.count() >= 1u ? 0 : -1);
+                    if (target_idx >= 0 && g_adv_rewind.restore_by_backlog_index(ctx, target_idx)) {
+                        g_hle_cfg.ui->show_toast("REWIND", 45);
+                    } else {
+                        g_hle_cfg.ui->show_toast("NO PREVIOUS LINE", 45);
+                    }
+                    g_suppress_cross_until_release = true;
+                    ps.buttons &= static_cast<uint16_t>(~PS2_BTN_CROSS);
+                }
+            }
+
+            if (g_suppress_cross_until_release) {
+                ps.buttons &= static_cast<uint16_t>(~PS2_BTN_CROSS);
+            }
+        }
+
+        if (!g_hle_cfg.ui->is_any_overlay_open() && g_hle_cfg.touch) {
             TouchAction ta = g_hle_cfg.touch->update(
                 ts, scene, backlog_open, g_hle_cfg.ui->config().touch_enabled);
             if (ta.request_toggle_adv_display) {
@@ -1752,11 +1991,15 @@ void hle_init(const HleConfig& cfg) {
 
     register_hle_hook(0x00119860u, hle_cstream_play_se, "CStream_PlaySe");
     register_hle_hook(0x00119b18u, hle_cstream_stop_se, "CStream_StopSe");
+    register_hle_hook(0x0011c3f8u, hle_adv_stop_voice, "adv_stop_voice");
     register_hle_hook(0x001042a0u, hle_h3d_submit_quad, "h3d_submit_quad");
     register_hle_hook(0x00104aa8u, hle_h3d_submit_quad_zoom, "h3d_submit_quad_zoom");
     register_hle_hook(0x00139d58u, hle_adv_trans_d58, "adv_trans_d58");
     register_hle_hook(0x00139e58u, hle_adv_stand_crossfade_noop, "adv_stand_crossfade_e58");
     register_hle_hook(0x00139f58u, hle_adv_stand_crossfade_noop, "adv_stand_crossfade_f58");
+    register_hle_hook(0x0013ae90u, hle_adv_push_backlog, "adv_push_backlog");
+    register_hle_hook(0x0013af58u, hle_adv_clear_backlog_1, "adv_clear_backlog_1");
+    register_hle_hook(0x0013b150u, hle_adv_clear_backlog_2, "adv_clear_backlog_2");
     register_hle_hook(0x0014e500u, hle_adv_transition_draw, "adv_transition_draw");
     register_hle_hook(0x0017e670u, hle_adv_draw_stand, "adv_draw_stand");
     register_hle_hook(0x0017e960u, hle_adv_stand_change, "adv_stand_change");

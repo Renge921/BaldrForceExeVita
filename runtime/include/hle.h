@@ -68,6 +68,10 @@ void hle_battle_open_combat_create(CpuContext& ctx);
 void hle_notify_event_battle_map_drawn(EeMemory* mem);
 bool hle_is_event_battle_active();
 
+// Record the current frame's battle tilemap camera world coordinates (pixels) from hle_battle_draw_map
+// so GxmRenderer can interpolate all background tiles with a single coherent scroll vector.
+void hle_set_battle_camera(int32_t cam_x, int32_t cam_y);
+
 // Detect current game scene from guest EE memory (tracks ADV story continuity across
 // transient script states like fade/wait/window-open/close so 16:9 never flickers to 4:3).
 void detect_game_scene(EeMemory* mem, SceneMode& out_mode, bool& out_backlog);
@@ -76,5 +80,11 @@ void reset_scene_detector_state();
 // Synchronize DisplayConfig & battle widescreen state immediately before the first DMA
 // draw kick of a frame so scene transitions (e.g. closing menu/backlog) apply with 0-frame lag.
 void hle_sync_display_config_before_draw(EeMemory* mem);
+
+// Voice-continue feature (func_0011c3f8): returns true when a voice-stop call originating from
+// ADV message-window text advance/clear should be suppressed so the current voice keeps playing
+// until the next voice starts (while still stopping on scene teardown / backlog close).
+bool hle_should_suppress_adv_voice_stop(bool voice_continue, uint32_t return_addr);
+void hle_adv_stop_voice(CpuContext& ctx);
 
 } // namespace bfe

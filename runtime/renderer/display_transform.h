@@ -33,9 +33,10 @@ inline bool is_adv_wide_bg_layer(const GsVertex* verts, size_t count,
     if (!wide_active) return false;
     if (!verts || count == 0) return false;
 
-    // Character stand sprites tagged by hle_adv_draw_stand -> GsState always stay 4:3
+    // Character stand sprites tagged by hle_adv_draw_stand -> GsState (z == -1.0f) always stay 4:3
     // (including when the message window is hidden in AdvHideWindow mode).
-    if (verts[0].z < 0.0f) {
+    // Battle background tiles tagged with z == -2.0f are NOT stands and stay in the wide BG layer.
+    if (verts[0].z < -0.5f && verts[0].z > -1.5f) {
         return false;
     }
 
