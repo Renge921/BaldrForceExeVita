@@ -12,6 +12,7 @@
 #include "vif1_vu1.h"
 #include "renderer.h"
 #include "display_transform.h"
+#include "battle_bg_interp.h"
 #include "overlay_ui.h"
 #include "gotf_font.h"
 #include "weapon_chart.h"
@@ -1305,6 +1306,81 @@ void test_app_config_and_ui_controller() {
         ui.process_pad_input(bfe::PS2_BTN_SELECT);
     }
     EXPECT_EQ(ui.config().adv_display_mode == bfe::AdvDisplayMode::FIT_4_3, true);
+
+    // 3. R1 hold vs R1+SELECT skip mode toggle (same behavior as left swipe)
+    ui.process_pad_input(0);
+    // R1 alone: hold-only skip (does not latch adv_skip_active)
+    EXPECT_EQ(ui.process_pad_input(bfe::PS2_BTN_R1), bfe::PS2_BTN_R1);
+    EXPECT_EQ(ui.is_adv_skip_active(), false);
+    EXPECT_EQ(ui.process_pad_input(0), 0u);
+
+    // R1+SELECT in AdvNormal (even with touch disabled) toggles skip ON and holds R1
+    ui.mutable_config().touch_enabled = false;
+    uint16_t skip_combo = bfe::PS2_BTN_R1 | bfe::PS2_BTN_SELECT;
+    EXPECT_EQ((ui.process_pad_input(skip_combo) & bfe::PS2_BTN_R1) != 0, true);
+    EXPECT_EQ(ui.is_adv_skip_active(), true);
+    EXPECT_EQ(ui.display_config().overlay.toast_text == "SKIP MODE: ON", true);
+    // Holding R1+SELECT for 35 frames must NOT trigger SELECT-hold 4:3<->16:9 toggle
+    for (int f = 0; f < 35; ++f) {
+        ui.process_pad_input(skip_combo);
+    }
+    EXPECT_EQ(ui.config().adv_display_mode == bfe::AdvDisplayMode::FIT_4_3, true);
+    // Releasing all buttons keeps R1 injected
+    EXPECT_EQ(ui.process_pad_input(0), bfe::PS2_BTN_R1);
+    EXPECT_EQ(ui.is_adv_skip_active(), true);
+
+    // Pressing R1+SELECT again toggles skip OFF and immediately suppresses R1 until released
+    EXPECT_EQ((ui.process_pad_input(skip_combo) & bfe::PS2_BTN_R1) == 0, true);
+    EXPECT_EQ(ui.is_adv_skip_active(), false);
+    EXPECT_EQ(ui.display_config().overlay.toast_text == "SKIP MODE: OFF", true);
+    EXPECT_EQ((ui.process_pad_input(bfe::PS2_BTN_R1) & bfe::PS2_BTN_R1) == 0, true);
+    EXPECT_EQ(ui.process_pad_input(0), 0u);
+
+    // CIRCLE cancels active skip without passing CIRCLE through to the game
+    ui.process_pad_input(skip_combo);
+    ui.process_pad_input(0);
+    EXPECT_EQ(ui.is_adv_skip_active(), true);
+    EXPECT_EQ(ui.process_pad_input(bfe::PS2_BTN_CIRCLE), 0u);
+    EXPECT_EQ(ui.is_adv_skip_active(), false);
+    EXPECT_EQ(ui.display_config().overlay.toast_text == "SKIP MODE: OFF", true);
+    EXPECT_EQ(ui.process_pad_input(bfe::PS2_BTN_CIRCLE), 0u); // still suppressed until release
+    EXPECT_EQ(ui.process_pad_input(0), 0u);
+
+    // TRIANGLE cancels active skip AND passes TRIANGLE through for auto mode toggle
+    ui.process_pad_input(skip_combo);
+    ui.process_pad_input(0);
+    EXPECT_EQ(ui.is_adv_skip_active(), true);
+    EXPECT_EQ(ui.process_pad_input(bfe::PS2_BTN_TRIANGLE), bfe::PS2_BTN_TRIANGLE);
+    EXPECT_EQ(ui.is_adv_skip_active(), false);
+    EXPECT_EQ(ui.process_pad_input(0), 0u);
+
+    // Chord safety with L1+R1+SELECT: if R1+SELECT lands 1 frame before L1, undo the skip toggle
+    EXPECT_EQ(ui.is_adv_skip_active(), false);
+    ui.process_pad_input(skip_combo);
+    EXPECT_EQ(ui.is_adv_skip_active(), true);
+    EXPECT_EQ(ui.process_pad_input(combo), 0u); // L1 added -> opens menu & reverts skip toggle
+    EXPECT_EQ(ui.is_menu_open(), true);
+    EXPECT_EQ(ui.is_adv_skip_active(), false);
+    // Releasing L1 first (leaving R1+SELECT held) must NOT toggle skip
+    ui.process_pad_input(skip_combo);
+    EXPECT_EQ(ui.is_adv_skip_active(), false);
+    // Close menu with L1+R1+SELECT then release L1 first -> still no false skip toggle
+    ui.process_pad_input(0);
+    ui.process_pad_input(combo);
+    EXPECT_EQ(ui.is_menu_open(), false);
+    ui.process_pad_input(skip_combo);
+    EXPECT_EQ(ui.is_adv_skip_active(), false);
+    ui.process_pad_input(0);
+
+    // Outside AdvNormal (Battle / backlog), R1+SELECT does not activate skip and active skip auto-cancels
+    ui.process_pad_input(skip_combo);
+    ui.process_pad_input(0);
+    EXPECT_EQ(ui.is_adv_skip_active(), true);
+    ui.set_scene_state(bfe::SceneMode::Battle, false);
+    EXPECT_EQ(ui.is_adv_skip_active(), false);
+    EXPECT_EQ((ui.process_pad_input(skip_combo) & bfe::PS2_BTN_R1) != 0, true);
+    EXPECT_EQ(ui.is_adv_skip_active(), false);
+
     std::filesystem::remove(cfg_path, ec);
 }
 
@@ -1375,6 +1451,15 @@ void test_adv_touch_gestures() {
     tc.update(make_2(0.3f, 0.5f, 0.7f, 0.5f), bfe::SceneMode::AdvNormal, false, true);
     auto a8 = tc.update(none, bfe::SceneMode::AdvNormal, false, true);
     EXPECT_EQ(a8.request_toggle_adv_display, true);
+
+    // 9. Shared skip state: preserved when touch_enabled=false, cancelled on tap when touch_enabled=true
+    tc.set_skip_active(true);
+    tc.update(none, bfe::SceneMode::AdvNormal, false, false);
+    EXPECT_EQ(tc.is_skip_active(), true);
+    tc.update(make_1(0.5f, 0.5f), bfe::SceneMode::AdvNormal, false, true);
+    auto a9 = tc.update(none, bfe::SceneMode::AdvNormal, false, true);
+    EXPECT_EQ(tc.is_skip_active(), false);
+    EXPECT_EQ((a9.injected_buttons & bfe::PS2_BTN_CIRCLE) == 0, true);
 }
 
 void test_display_transform_and_wallpaper() {
@@ -1817,6 +1902,80 @@ void test_battle_open_combat_centering() {
     bfe::register_hle_hook(0x001a0f28u, nullptr, "battle_open_combat_sprite");
 }
 
+void test_adv_logout_voice_message_centering() {
+    bfe::EeMemory mem;
+    bfe::CpuContext ctx;
+    ctx.reset();
+    ctx.mem = &mem;
+
+    bfe::HleConfig cfg;
+    bfe::hle_init(cfg);
+
+    // 1. Permanent hooks registered; temporary helper hooks are inactive outside draw/init
+    EXPECT_EQ(bfe::try_invoke_hle(ctx, 0x00188090u), false);
+    EXPECT_EQ(bfe::try_invoke_hle(ctx, 0x00132ae8u), false);
+    EXPECT_EQ(bfe::try_invoke_hle(ctx, 0x0015ec28u), false);
+
+    // 2. Bar rect expansion: x1=640 -> 848, other widths unchanged
+    ctx.set_u32(7, 640u);
+    bfe::hle_voice_msg_bar_rect(ctx);
+    EXPECT_EQ(ctx.u32(7), 848u);
+
+    ctx.set_u32(7, 320u);
+    bfe::hle_voice_msg_bar_rect(ctx);
+    EXPECT_EQ(ctx.u32(7), 320u);
+    bfe::register_hle_hook(0x00188090u, nullptr, "voice_msg_bar_rect");
+
+    // 3. Upper/lower hex accent ani X centering: 320 -> 424 (+104px)
+    ctx.set_s32(6, 320);
+    bfe::hle_voice_msg_ani_draw(ctx);
+    EXPECT_EQ(ctx.s32(6), 424);
+    EXPECT_EQ(ctx.s64(6), 424ll);
+    bfe::register_hle_hook(0x00132ae8u, nullptr, "voice_msg_ani_draw");
+
+    // 4. FlashLine init endpoint patch & restore (640 -> 848 during call, restored to 640 after)
+    const uint32_t params = 0x00200000u;
+    const uint32_t pts    = 0x00200100u;
+    mem.write32(params + 88u, pts);
+    mem.write32(pts + 0u,  0u);
+    mem.write32(pts + 4u,  176u);
+    mem.write32(pts + 8u,  640u);
+    mem.write32(pts + 12u, 176u);
+    mem.write32(pts + 16u, static_cast<uint32_t>(-1));
+    ctx.set_u32(5, params);
+    bfe::hle_voice_msg_flash_line_init(ctx);
+    EXPECT_EQ(mem.read32(pts + 0u), 0u);
+    EXPECT_EQ(mem.read32(pts + 8u), 640u);
+    bfe::register_hle_hook(0x0015ec28u, nullptr, "voice_msg_flash_line_init");
+
+    // 5. CVoiceMessage::Draw & CVoiceMessageControler::Draw preserve state and clean up hooks
+    const uint32_t vm_obj = 0x00200200u;
+    mem.write32(vm_obj + 12u, 224u);
+    const uint32_t kTextXAddr = 0x003b5a84u;
+    const uint32_t k220fBits  = 0x435c0000u; // 220.0f
+    mem.write32(kTextXAddr, k220fBits);
+
+    bfe::hle_set_battle_wide_active_for_test(true);
+    ctx.set_u32(4, vm_obj);
+    EXPECT_EQ(bfe::try_invoke_hle(ctx, 0x0018a5c0u), true);
+    EXPECT_EQ(mem.read32(vm_obj + 12u), 224u);
+
+    EXPECT_EQ(bfe::try_invoke_hle(ctx, 0x0018a920u), true);
+    EXPECT_EQ(bfe::try_invoke_hle(ctx, 0x0015ec28u), false);
+
+    EXPECT_EQ(bfe::try_invoke_hle(ctx, 0x0018af90u), true);
+    EXPECT_EQ(mem.read32(kTextXAddr), k220fBits);
+    EXPECT_EQ(bfe::try_invoke_hle(ctx, 0x00188090u), false);
+    EXPECT_EQ(bfe::try_invoke_hle(ctx, 0x00132ae8u), false);
+
+    // 6. Non-widescreen mode leaves everything untouched
+    bfe::hle_set_battle_wide_active_for_test(false);
+    EXPECT_EQ(bfe::try_invoke_hle(ctx, 0x0018a5c0u), true);
+    EXPECT_EQ(mem.read32(vm_obj + 12u), 224u);
+    EXPECT_EQ(bfe::try_invoke_hle(ctx, 0x0018af90u), true);
+    EXPECT_EQ(mem.read32(kTextXAddr), k220fBits);
+}
+
 void test_adv_rewind_and_backlog_jump() {
     // 1. AdvRewindManager ring buffer & bounds (max 100)
     bfe::AdvRewindManager mgr(4); // small bound for wrap test
@@ -2072,6 +2231,160 @@ void test_adv_rewind_and_backlog_jump() {
 
     mem.write32(bfe::adv_addr::kMsgWinArray, 0u);
     bfe::reset_scene_detector_state();
+
+    // 7. Seamless same-scene rewind detection, in-place restore (no func_0013b7b8 / no black fade),
+    //    differential stand sync, and instant message window open (state 0 -> 1)
+    {
+        constexpr uint32_t kSaveObj    = 0x00850000u;
+        constexpr uint32_t kSceneMgr   = 0x00860000u;
+        constexpr uint32_t kScriptMgr  = 0x00861000u;
+        constexpr uint32_t kBgObj      = 0x00862000u;
+        constexpr uint32_t kStandKeep  = 0x00863000u;
+        constexpr uint32_t kStandDrop  = 0x00863200u;
+        constexpr uint32_t kStandVt    = 0x00863400u;
+        constexpr uint32_t kNewWinObj  = 0x00864000u;
+        constexpr uint32_t kNewWinVt   = 0x00864200u;
+        constexpr uint32_t kMockStandDel = 0x00109100u;
+        constexpr uint32_t kMockWinOpen  = 0x00109110u;
+
+        mem.write32(bfe::adv_addr::kSaveObjPtr, kSaveObj);
+        mem.write32(bfe::adv_addr::kSceneMgrPtr, kSceneMgr);
+        mem.write32(bfe::adv_addr::kScriptMgrPtr, kScriptMgr);
+        mem.write32(bfe::adv_addr::kBgObjPtr, kBgObj);
+        mem.write32(kSaveObj + bfe::adv_addr::kSaveOffBgId, 641u);
+        mem.write32(kSaveObj + bfe::adv_addr::kSaveOffBgSub, 0u);
+        mem.write8(kSaveObj + bfe::adv_addr::kSaveOffFlag9044, 0u);
+        mem.write8(kSaveObj + bfe::adv_addr::kSaveOffFlag9045, 0u);
+        mem.write8(kSaveObj + bfe::adv_addr::kSaveOffFlag9046, 0u);
+        mem.write16(kSaveObj + bfe::adv_addr::kSaveOffColor9050, 0u);
+        std::memset(mem.main_ram() + kSaveObj + bfe::adv_addr::kSaveOffScriptName, 0, 32u);
+        std::memcpy(mem.main_ram() + kSaveObj + bfe::adv_addr::kSaveOffScriptName, "jyosyo01.bin", 12u);
+
+        auto make_scene_snap = [](int32_t bg_id, const char* scr, uint8_t f46, uint32_t vid, const char* txt) {
+            bfe::AdvSnapshot s{};
+            s.main_data.assign(bfe::adv_addr::kMainDataSize, 0u);
+            s.var_data.assign(bfe::adv_addr::kVarDataSize, 0u);
+            s.bat_data.assign(bfe::adv_addr::kBatDataSize, 0u);
+            std::memcpy(s.main_data.data() + bfe::adv_addr::kMainOffBgId, &bg_id, sizeof(bg_id));
+            std::memcpy(s.main_data.data() + bfe::adv_addr::kMainOffScriptName, scr, std::strlen(scr));
+            s.main_data[bfe::adv_addr::kMainOffFlag9046] = f46;
+            s.backlog_voice_id = vid;
+            s.backlog_text = txt;
+            return s;
+        };
+
+        auto same_snap = make_scene_snap(641, "jyosyo01.bin", 0u, 201u, "PREV_SAME");
+        auto diff_bg   = make_scene_snap(642, "jyosyo01.bin", 0u, 202u, "DIFF_BG");
+        auto diff_scr  = make_scene_snap(641, "jyosyo02.bin", 0u, 203u, "DIFF_SCR");
+        auto diff_f46  = make_scene_snap(641, "jyosyo01.bin", 1u, 204u, "DIFF_F46");
+
+        EXPECT_EQ(bfe::AdvRewindManager::can_seamless_restore(&mem, same_snap), true);
+        EXPECT_EQ(bfe::AdvRewindManager::can_seamless_restore(&mem, diff_bg),   false);
+        EXPECT_EQ(bfe::AdvRewindManager::can_seamless_restore(&mem, diff_scr),  false);
+        EXPECT_EQ(bfe::AdvRewindManager::can_seamless_restore(&mem, diff_f46),  false);
+
+        // Set up live stands: slot 0 stays identical (id=10), slot 1 disappears (id=20 -> -1)
+        mem.write32(kSaveObj + bfe::adv_addr::kSaveOffStandIds + 0u, 10u);
+        mem.write32(kSaveObj + bfe::adv_addr::kSaveOffStandIds + 4u, 20u);
+        for (uint32_t i = 2; i < 5u; ++i) {
+            mem.write32(kSaveObj + bfe::adv_addr::kSaveOffStandIds + i * 4u, static_cast<uint32_t>(-1));
+        }
+        mem.write32(kStandKeep, kStandVt);
+        mem.write32(kStandDrop, kStandVt);
+        mem.write32(kStandVt + 40u, kMockStandDel);
+        mem.write32(bfe::adv_addr::kStandArray + 0u, kStandKeep);
+        mem.write32(bfe::adv_addr::kStandArray + 4u, kStandDrop);
+
+        static int s_full_load_calls = 0;
+        static int s_stop_voice_calls = 0;
+        static int s_bgm_calls = 0;
+        static int s_win_open_cb = 0;
+        static std::vector<uint32_t> s_deleted_stands;
+        s_full_load_calls = 0;
+        s_stop_voice_calls = 0;
+        s_bgm_calls = 0;
+        s_win_open_cb = 0;
+        s_deleted_stands.clear();
+
+        auto noop = [](bfe::CpuContext&) {};
+        auto mock_full = [](bfe::CpuContext&) { ++s_full_load_calls; };
+        auto mock_stop_v = [](bfe::CpuContext&) { ++s_stop_voice_calls; };
+        auto mock_bgm = [](bfe::CpuContext&) { ++s_bgm_calls; };
+        auto mock_deser = [](bfe::CpuContext& c) {
+            // Simulate deserializing target save_obj: slot 0 stays 10, slot 1 becomes -1, bgm=5
+            uint32_t so = c.u32(4);
+            c.mem->write32(so + bfe::adv_addr::kSaveOffStandIds + 0u, 10u);
+            c.mem->write32(so + bfe::adv_addr::kSaveOffStandIds + 4u, static_cast<uint32_t>(-1));
+            c.mem->write32(so + bfe::adv_addr::kSaveOffBgmId, 5u);
+        };
+        auto mock_stand_del = [](bfe::CpuContext& c) { s_deleted_stands.push_back(c.u32(4)); };
+        auto mock_win_open  = [](bfe::CpuContext&) { ++s_win_open_cb; };
+
+        bfe::register_hle_hook(bfe::adv_addr::kFuncLoadSlot,    mock_full,      "t_load");
+        bfe::register_hle_hook(bfe::adv_addr::kFuncStopVoice,   mock_stop_v,    "t_stopv");
+        bfe::register_hle_hook(bfe::adv_addr::kFuncReadSlot998, noop,           "t_r998");
+        bfe::register_hle_hook(bfe::adv_addr::kFuncDeserialize, mock_deser,     "t_deser");
+        bfe::register_hle_hook(bfe::adv_addr::kFuncClearLog2,   noop,           "t_clr2");
+        bfe::register_hle_hook(bfe::adv_addr::kFuncRestoreScr,  noop,           "t_rscr");
+        bfe::register_hle_hook(bfe::adv_addr::kFuncSyncBatLoad, noop,           "t_sbat");
+        bfe::register_hle_hook(bfe::adv_addr::kFuncPlayBgm,     mock_bgm,       "t_bgm");
+        bfe::register_hle_hook(bfe::adv_addr::kFuncSetBatFlag1, noop,           "t_bf1");
+        bfe::register_hle_hook(bfe::adv_addr::kFuncSetBatFlag2, noop,           "t_bf2");
+        bfe::register_hle_hook(bfe::adv_addr::kFuncQuickSave,   noop,           "t_qs");
+        bfe::register_hle_hook(bfe::adv_addr::kFuncPushBacklog, noop,           "t_pb");
+        bfe::register_hle_hook(kMockStandDel,                   mock_stand_del, "t_sdel");
+        bfe::register_hle_hook(kMockWinOpen,                    mock_win_open,  "t_wopen");
+
+        bfe::AdvRewindManager smgr(4);
+        smgr.push_snapshot_for_test(same_snap);
+        smgr.push_snapshot_for_test(make_scene_snap(641, "jyosyo01.bin", 0u, 205u, "CUR_SAME"));
+
+        mem.write32(bfe::adv_addr::kMainState, 0u);
+        mem.write32(kSceneMgr + 60u, 1u);
+        EXPECT_EQ(smgr.restore_by_backlog_index(ctx, 1), true);
+        EXPECT_EQ(smgr.last_restore_was_seamless(), true);
+        EXPECT_EQ(s_full_load_calls, 0);                        // Native fade-to-black loader skipped!
+        EXPECT_EQ(s_stop_voice_calls, 1);                       // Previous voice stopped
+        EXPECT_EQ(s_bgm_calls, 1);                              // BGM synced (no-op if same)
+        EXPECT_EQ(mem.read32(bfe::adv_addr::kMainState), 9u);   // Direct jump to main_st=9 (no main_st=8 fade)
+        EXPECT_EQ(mem.read32(kSceneMgr + 60u), 0u);             // No 1-frame offscreen black swap
+        EXPECT_EQ(mem.read32(bfe::adv_addr::kStandArray + 0u), kStandKeep); // Unchanged stand kept
+        EXPECT_EQ(mem.read32(bfe::adv_addr::kStandArray + 4u), 0u);         // Removed stand cleared
+        EXPECT_EQ(s_deleted_stands.size(), 1u);
+        EXPECT_EQ(s_deleted_stands[0], kStandDrop);
+
+        // Verify snap_open_windows_if_needed immediately completes state 0 -> 1 on newly created window
+        mem.write32(kNewWinObj, kNewWinVt);
+        mem.write32(kNewWinVt + 80u, kMockWinOpen);
+        mem.write32(kNewWinObj + 52u, 0u);
+        mem.write32(kNewWinObj + 56u, 8u);
+        mem.write32(kNewWinObj + 60u, 0u);  // opening animation
+        mem.write32(kNewWinObj + 64u, 36u); // full height target
+        mem.write32(bfe::adv_addr::kMsgWinArray, kNewWinObj);
+        smgr.snap_open_windows_if_needed(ctx);
+        EXPECT_EQ(mem.read32(kNewWinObj + 56u), 0u);
+        EXPECT_EQ(mem.read32(kNewWinObj + 52u), 36u);
+        EXPECT_EQ(mem.read32(kNewWinObj + 60u), 1u);
+        EXPECT_EQ(s_win_open_cb, 1);
+
+        // Cleanup hooks & pointers
+        mem.write32(bfe::adv_addr::kMsgWinArray, 0u);
+        mem.write32(bfe::adv_addr::kStandArray + 0u, 0u);
+        bfe::register_hle_hook(bfe::adv_addr::kFuncLoadSlot,    nullptr, "t_load");
+        bfe::register_hle_hook(bfe::adv_addr::kFuncStopVoice,   nullptr, "t_stopv");
+        bfe::register_hle_hook(bfe::adv_addr::kFuncReadSlot998, nullptr, "t_r998");
+        bfe::register_hle_hook(bfe::adv_addr::kFuncDeserialize, nullptr, "t_deser");
+        bfe::register_hle_hook(bfe::adv_addr::kFuncClearLog2,   nullptr, "t_clr2");
+        bfe::register_hle_hook(bfe::adv_addr::kFuncRestoreScr,  nullptr, "t_rscr");
+        bfe::register_hle_hook(bfe::adv_addr::kFuncSyncBatLoad, nullptr, "t_sbat");
+        bfe::register_hle_hook(bfe::adv_addr::kFuncPlayBgm,     nullptr, "t_bgm");
+        bfe::register_hle_hook(bfe::adv_addr::kFuncSetBatFlag1, nullptr, "t_bf1");
+        bfe::register_hle_hook(bfe::adv_addr::kFuncSetBatFlag2, nullptr, "t_bf2");
+        bfe::register_hle_hook(bfe::adv_addr::kFuncQuickSave,   nullptr, "t_qs");
+        bfe::register_hle_hook(bfe::adv_addr::kFuncPushBacklog, nullptr, "t_pb");
+        bfe::register_hle_hook(kMockStandDel,                   nullptr, "t_sdel");
+        bfe::register_hle_hook(kMockWinOpen,                    nullptr, "t_wopen");
+    }
 }
 
 void test_adv_voice_continue() {
@@ -2296,6 +2609,347 @@ void test_adv_face_dst_alpha_and_battle_bg_tag() {
     EXPECT_EQ((center_px >> 8) & 0xFFu, 255u);
     EXPECT_EQ((center_px >> 16) & 0xFFu, 255u);
     sw->shutdown();
+
+    // 3. Verify battle floor tilemap scroll consensus (compute_battle_bg_scroll_delta):
+    //    - Moving left (BG shifts right +11.32px) with right-edge tile clipped/resized
+    //    - Moving down (BG shifts up -15.86px) with top-edge tile clipped/UV-changed
+    //    - Zoom sequence (non-uniform scale) and camera cut (>96px jump) safely rejected
+    {
+        auto make_grid = [](float ox, float oy, float tile_w, float tile_h,
+                            bool clip_right, bool clip_top) {
+            std::vector<bfe::BattleBgQuad> q;
+            for (int r = 0; r < 4; ++r) {
+                for (int c = 0; c < 6; ++c) {
+                    float x0 = ox + c * tile_w;
+                    float y0 = oy + r * tile_h;
+                    float w = tile_w, h = tile_h;
+                    float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
+                    if (clip_right && c == 5) {
+                        w = tile_w * 0.6f;
+                        u1 = 0.6f;
+                    }
+                    if (clip_top && r == 0) {
+                        y0 += tile_h * 0.3f;
+                        h = tile_h * 0.7f;
+                        v0 = 0.3f;
+                    }
+                    q.push_back({ 0x5000ull + static_cast<uint64_t>((r * 6 + c) & 3),
+                                  x0, y0, w, h, u0, v0, u1, v1 });
+                }
+            }
+            return q;
+        };
+
+        auto prev_q = make_grid(0.0f, 0.0f, 145.0f, 145.0f, false, false);
+        // Move left -> BG shifts right (+11.32, 0), right-edge tiles change size & UV
+        auto cur_left = make_grid(11.32f, 0.0f, 145.0f, 145.0f, true, false);
+        float dx = 0.0f, dy = 0.0f;
+        size_t cv = 0, tv = 0;
+        EXPECT_EQ(bfe::compute_battle_bg_scroll_delta(prev_q.data(), prev_q.size(),
+                                                      cur_left.data(), cur_left.size(),
+                                                      dx, dy, &cv, &tv), true);
+        EXPECT_EQ(std::fabs(dx - 11.32f) < 0.01f, true);
+        EXPECT_EQ(std::fabs(dy) < 0.01f, true);
+        EXPECT_EQ(cv >= 18u, true);
+
+        // Move down -> BG shifts up (0, -15.86), top-edge tiles change size & UV
+        auto cur_down = make_grid(0.0f, -15.86f, 145.0f, 145.0f, false, true);
+        EXPECT_EQ(bfe::compute_battle_bg_scroll_delta(prev_q.data(), prev_q.size(),
+                                                      cur_down.data(), cur_down.size(),
+                                                      dx, dy, &cv, &tv), true);
+        EXPECT_EQ(std::fabs(dx) < 0.01f, true);
+        EXPECT_EQ(std::fabs(dy - (-15.86f)) < 0.01f, true);
+        EXPECT_EQ(cv >= 18u, true);
+
+        // Zoom sequence (tile size changes) -> must safely decline
+        auto cur_zoom = make_grid(5.0f, -5.0f, 160.0f, 160.0f, false, false);
+        EXPECT_EQ(bfe::compute_battle_bg_scroll_delta(prev_q.data(), prev_q.size(),
+                                                      cur_zoom.data(), cur_zoom.size(),
+                                                      dx, dy, &cv, &tv), false);
+
+        // Camera cut (>96px jump) -> must safely decline
+        auto cur_cut = make_grid(200.0f, 150.0f, 145.0f, 145.0f, false, false);
+        EXPECT_EQ(bfe::compute_battle_bg_scroll_delta(prev_q.data(), prev_q.size(),
+                                                      cur_cut.data(), cur_cut.size(),
+                                                      dx, dy, &cv, &tv), false);
+    }
+
+    // 4. Verify ADV stand/face fractional-tile UV clamping prevents sampling into unused 64x64 tile padding:
+    //    H3D submits u=[0.5625..W+0.375], v=[0.375..H+0.1875] for a WxH remainder tile inside a 64x64 texture.
+    //    Under half-pixel GPU linear filtering, u1=16.375/64 bleeds 37.5% from texel 16 (opaque mask padding).
+    //    Clamping to (W-0.5)/64 and (H-0.5)/64 eliminates the vertical/horizontal dark border line while
+    //    leaving full 64x64 tiles and non-stand draws untouched.
+    {
+        struct UvCaptureRenderer final : bfe::IRenderer {
+            float max_u = 0.0f, max_v = 0.0f;
+            float min_u = 999.0f, min_v = 999.0f;
+            const char* backend_name() const override { return "UvCapture"; }
+            bool init(int, int, bool) override { return true; }
+            void shutdown() override {}
+            void begin_frame() override {}
+            void end_frame() override {}
+            void clear(uint8_t, uint8_t, uint8_t, uint8_t) override {}
+            void set_scissor(int, int, int, int) override {}
+            void set_blend(const bfe::GsBlendState&) override {}
+            void set_alpha_test(const bfe::GsAlphaTestState&) override {}
+            void set_depth_test(const bfe::GsDepthTestState&) override {}
+            void upload_texture(uint64_t, int, int, const uint32_t*) override {}
+            bool has_texture(uint64_t) const override { return true; }
+            void draw_triangles(const bfe::GsVertex* verts, size_t count, uint64_t, bool, bool) override {
+                max_u = 0.0f; max_v = 0.0f; min_u = 999.0f; min_v = 999.0f;
+                for (size_t i = 0; i < count; ++i) {
+                    if (verts[i].u > max_u) max_u = verts[i].u;
+                    if (verts[i].v > max_v) max_v = verts[i].v;
+                    if (verts[i].u < min_u) min_u = verts[i].u;
+                    if (verts[i].v < min_v) min_v = verts[i].v;
+                }
+            }
+            bool save_png(const std::string&) override { return false; }
+            bool pump_events() override { return true; }
+        };
+
+        UvCaptureRenderer uv_cap;
+        bfe::GsState gs_uv;
+        gs_uv.set_renderer(&uv_cap);
+        // Set TEX0_1: tbp0=0x1180, tbw=1, psm=PSMT4HH(0x2C), tw=6 (64), th=6 (64)
+        uint64_t tex0_64x64 = 0x1180ull | (1ull << 14) | (0x2Cull << 20) | (6ull << 26) | (6ull << 30);
+        // Write TEX0_1 via A+D GIF packet
+        uint8_t reg_pkt[32]{};
+        uint64_t reg_lo = 1ull | (1ull << 60); // nloop=1, nreg=1
+        uint64_t reg_hi = 0x0Eull;             // A+D
+        std::memcpy(reg_pkt + 0, &reg_lo, 8);
+        std::memcpy(reg_pkt + 8, &reg_hi, 8);
+        std::memcpy(reg_pkt + 16, &tex0_64x64, 8);
+        uint64_t reg_addr = 0x06ull; // TEX0_1
+        std::memcpy(reg_pkt + 24, &reg_addr, 8);
+        gs_uv.process_gif_packet(reg_pkt, sizeof(reg_pkt));
+
+        std::vector<uint8_t> vu(16384, 0);
+        auto submit_quad = [&](float z_in, float u0_px, float u1_px, float v0_px, float v1_px) {
+            std::memset(vu.data(), 0, 12 * 16);
+            float pos[4][4] = {
+                { 100.0f, 100.0f, z_in, 0.0f },
+                { 116.0f, 100.0f, z_in, 0.0f },
+                { 100.0f, 148.0f, z_in, 0.0f },
+                { 116.0f, 148.0f, z_in, 0.0f },
+            };
+            float uv[4][4] = {
+                { u0_px, v0_px, 0.0f, 0.0f },
+                { u1_px, v0_px, 0.0f, 0.0f },
+                { u0_px, v1_px, 0.0f, 0.0f },
+                { u1_px, v1_px, 0.0f, 0.0f },
+            };
+            uint32_t col[4] = { 0, 0, 0, 127 };
+            for (int i = 0; i < 4; ++i) {
+                std::memcpy(vu.data() + (i * 3 + 0) * 16, pos[i], 16);
+                std::memcpy(vu.data() + (i * 3 + 1) * 16, uv[i], 16);
+                std::memcpy(vu.data() + (i * 3 + 2) * 16, col, 16);
+            }
+            // PACKED, nloop=4, PRE=1, PRIM=4 (TRIANGLE_STRIP) | TME(1<<4) | FST(1<<8), nreg=3 (0x531: RGBAQ, UV, XYZ2)
+            uint64_t prim = 4ull | (1ull << 4) | (1ull << 8);
+            uint64_t tag_lo = 4ull | (1ull << 46) | (prim << 47) | (3ull << 60);
+            uint64_t tag_hi = 0x531ull;
+            EXPECT_EQ(gs_uv.submit_vu1_2d_strip(tag_lo, tag_hi, 0.0f, 0.0f, 4u, true, vu.data(), 0u), true);
+        };
+
+        // Fractional face tile (GOND1-1_00: rem_w=16, rem_h=48) with stand tag (z=256.0f):
+        submit_quad(256.0f, 0.5625f, 16.375f, 0.375f, 48.1875f);
+        EXPECT_EQ(std::fabs(uv_cap.min_u * 64.0f - 0.5625f) < 0.01f, true);
+        EXPECT_EQ(std::fabs(uv_cap.max_u * 64.0f - 15.5f) < 0.01f, true);
+        EXPECT_EQ(std::fabs(uv_cap.max_v * 64.0f - 47.5f) < 0.01f, true);
+
+        // Full 64x64 stand tile: must NOT be clamped (hardware CLAMP handles >= 1.0)
+        submit_quad(256.0f, 0.5625f, 64.375f, 0.375f, 64.1875f);
+        EXPECT_EQ(uv_cap.max_u * 64.0f > 64.0f, true);
+        EXPECT_EQ(uv_cap.max_v * 64.0f > 64.0f, true);
+
+        // Non-stand draw (z=0.0f): must NOT be modified
+        submit_quad(0.0f, 0.5625f, 16.375f, 0.375f, 48.1875f);
+        EXPECT_EQ(std::fabs(uv_cap.max_u * 64.0f - 16.375f) < 0.01f, true);
+        EXPECT_EQ(std::fabs(uv_cap.max_v * 64.0f - 48.1875f) < 0.01f, true);
+    }
+
+    // 5. Verify L1 triggers native BACK LOG even during ADV event-battle scenes (ev_battle == true)
+    //    and suppresses raw L1 from reaching game logic while keeping CROSS rewind disabled in event battles.
+    {
+        struct MockPadInput final : bfe::IInput {
+            uint16_t buttons = 0;
+            const char* backend_name() const override { return "MockPad"; }
+            bool init() override { return true; }
+            void shutdown() override {}
+            void poll() override {}
+            bfe::PadState get_pad(int) const override {
+                bfe::PadState p{};
+                p.buttons = buttons;
+                return p;
+            }
+        };
+
+        bfe::EeMemory mem;
+        bfe::CpuContext ctx{};
+        ctx.reset();
+        ctx.mem = &mem;
+
+        MockPadInput pad;
+        bfe::AppUiController ui;
+        ui.init("", "");
+        bfe::HleConfig cfg{};
+        cfg.input = &pad;
+        cfg.ui = &ui;
+        bfe::hle_init(cfg);
+        bfe::reset_scene_detector_state();
+
+        // Set up ADV Normal state + menu_obj with BACK LOG item (id=3, enabled=1)
+        const uint32_t kMenuObj = 0x00180000u;
+        const uint32_t kBtnObj  = 0x00180400u;
+        mem.write32(0x00299c44u, 0u);          // in_battle = 0
+        mem.write32(0x002e2908u, kMenuObj);    // menu_obj
+        mem.write16(kMenuObj + 34u, 0u);       // menu_st = 0 (closed)
+        mem.write32(kMenuObj + 140u, 1u);      // n_items = 1
+        mem.write32(kMenuObj + 40u, kBtnObj);  // item[0]
+        mem.write16(kBtnObj + 28u, 3u);        // id = 3 (BACK LOG)
+        mem.write8(kBtnObj + 89u, 1u);         // enabled = 1
+        mem.write32(0x002e2ba8u, 0u);          // main_st = 0
+        mem.write32(0x002e2bacu, 2u);          // sub_st = 2 (ADV anchor)
+
+        // Activate event-battle flag via hle_notify_event_battle_map_drawn
+        const uint32_t kMgr = 0x00181000u;
+        const uint32_t kVp  = 0x00181200u;
+        mem.write32(0x00343420u, kMgr);
+        mem.write32(kMgr + 56u, kVp);
+        mem.write32(kVp + 20u, 480u);
+        bfe::hle_notify_event_battle_map_drawn(&mem);
+        EXPECT_EQ(bfe::hle_is_event_battle_active(), true);
+
+        // Spy on func_0015d8a0 (ADV menu item trigger)
+        static int s_backlog_calls = 0;
+        static uint32_t s_cur_btn_at_call = 0;
+        s_backlog_calls = 0;
+        s_cur_btn_at_call = 0;
+        bfe::register_hle_hook(0x0015d8a0u, [](bfe::CpuContext& c) {
+            ++s_backlog_calls;
+            uint32_t mobj = c.u32(4);
+            s_cur_btn_at_call = c.mem->read32(mobj + 104u);
+        }, "mock_adv_menu_trigger");
+
+        const uint32_t kPadBuf = 0x00182000u;
+        // Frame 1: no buttons pressed (establish baseline)
+        pad.buttons = 0;
+        ctx.set_u32(4, 0u);
+        ctx.set_u32(5, 0u);
+        ctx.set_u32(6, kPadBuf);
+        EXPECT_EQ(bfe::try_invoke_hle(ctx, 0x001fd0f0u), true); // scePadRead
+
+        // Frame 2: press L1 during event battle -> must invoke BACK LOG and suppress L1 in pad buffer
+        pad.buttons = bfe::PS2_BTN_L1;
+        ctx.set_u32(4, 0u);
+        ctx.set_u32(5, 0u);
+        ctx.set_u32(6, kPadBuf);
+        EXPECT_EQ(bfe::try_invoke_hle(ctx, 0x001fd0f0u), true);
+        EXPECT_EQ(s_backlog_calls, 1);
+        EXPECT_EQ(s_cur_btn_at_call, kBtnObj);
+        uint16_t pad_raw = static_cast<uint16_t>(mem.read8(kPadBuf + 2u)) |
+                           (static_cast<uint16_t>(mem.read8(kPadBuf + 3u)) << 8);
+        uint16_t pad_pressed = static_cast<uint16_t>(~pad_raw);
+        EXPECT_EQ((pad_pressed & bfe::PS2_BTN_L1) == 0u, true);
+
+        // Frame 3: when backlog item is temporarily disabled (menu_st stays 0), holding L1 must still be suppressed
+        mem.write16(kMenuObj + 34u, 0u);
+        mem.write8(kBtnObj + 89u, 0u);
+        ctx.set_u32(4, 0u);
+        ctx.set_u32(5, 0u);
+        ctx.set_u32(6, kPadBuf);
+        EXPECT_EQ(bfe::try_invoke_hle(ctx, 0x001fd0f0u), true);
+        EXPECT_EQ(s_backlog_calls, 1);
+        pad_raw = static_cast<uint16_t>(mem.read8(kPadBuf + 2u)) |
+                  (static_cast<uint16_t>(mem.read8(kPadBuf + 3u)) << 8);
+        pad_pressed = static_cast<uint16_t>(~pad_raw);
+        EXPECT_EQ((pad_pressed & bfe::PS2_BTN_L1) == 0u, true);
+
+        // Frame 4: press CROSS during event battle -> must NOT rewind, must play battle combo-limit error SE
+        // (func_0012efe0(5, 0)), show toast, and suppress CROSS from reaching game logic.
+        static int s_err_se_calls = 0;
+        static uint32_t s_err_se_a0 = 0;
+        static uint32_t s_err_se_a1 = 0;
+        s_err_se_calls = 0;
+        s_err_se_a0 = 0;
+        s_err_se_a1 = 0;
+        bfe::register_hle_hook(bfe::adv_addr::kFuncPlayBatSe, [](bfe::CpuContext& c) {
+            ++s_err_se_calls;
+            s_err_se_a0 = c.u32(4);
+            s_err_se_a1 = c.u32(5);
+        }, "mock_play_bat_se");
+
+        pad.buttons = 0;
+        ctx.set_u32(4, 0u); ctx.set_u32(5, 0u); ctx.set_u32(6, kPadBuf);
+        EXPECT_EQ(bfe::try_invoke_hle(ctx, 0x001fd0f0u), true);
+
+        pad.buttons = bfe::PS2_BTN_CROSS;
+        ctx.set_u32(4, 0u); ctx.set_u32(5, 0u); ctx.set_u32(6, kPadBuf);
+        EXPECT_EQ(bfe::try_invoke_hle(ctx, 0x001fd0f0u), true);
+        EXPECT_EQ(s_err_se_calls, 1);
+        EXPECT_EQ(s_err_se_a0, bfe::adv_addr::kBatSeComboLimit);
+        EXPECT_EQ(s_err_se_a1, 0u);
+        EXPECT_EQ(ui.display_config().overlay.toast_text == "NOT AVAILABLE IN EVENT BATTLE", true);
+        pad_raw = static_cast<uint16_t>(mem.read8(kPadBuf + 2u)) |
+                  (static_cast<uint16_t>(mem.read8(kPadBuf + 3u)) << 8);
+        pad_pressed = static_cast<uint16_t>(~pad_raw);
+        EXPECT_EQ((pad_pressed & bfe::PS2_BTN_CROSS) == 0u, true);
+
+        // Frame 5-7: open backlog (menu_st=7 -> AdvModal) during event battle and run 3 VSyncs without
+        // map draw -> g_event_battle_active must stay true while modal is open.
+        const uint32_t kBlogObj  = 0x00183000u;
+        const uint32_t kBlogItem = 0x00183800u;
+        mem.write16(kMenuObj + 34u, 7u); // backlog open
+        mem.write32(bfe::adv_addr::kBacklogUiPtr, kBlogObj);
+        mem.write16(kBlogObj + 1092u, 4u);
+        mem.write32(kBlogObj + 1072u, kBlogItem);
+        mem.write16(kBlogItem + 28u, 1u);
+        for (int f = 0; f < 3; ++f) {
+            EXPECT_EQ(bfe::try_invoke_hle(ctx, 0x001f7e78u), true); // sceGsSyncV
+        }
+        EXPECT_EQ(bfe::hle_is_event_battle_active(), true);
+
+        // Press SQUARE in event-battle backlog -> must NOT open jump confirm, must play combo-limit SE & toast
+        pad.buttons = 0;
+        ctx.set_u32(4, 0u); ctx.set_u32(5, 0u); ctx.set_u32(6, kPadBuf);
+        EXPECT_EQ(bfe::try_invoke_hle(ctx, 0x001fd0f0u), true);
+
+        pad.buttons = bfe::PS2_BTN_SQUARE;
+        ctx.set_u32(4, 0u); ctx.set_u32(5, 0u); ctx.set_u32(6, kPadBuf);
+        EXPECT_EQ(bfe::try_invoke_hle(ctx, 0x001fd0f0u), true);
+        EXPECT_EQ(ui.is_confirm_open(), false);
+        EXPECT_EQ(s_err_se_calls, 2);
+        EXPECT_EQ(s_err_se_a0, bfe::adv_addr::kBatSeComboLimit);
+        EXPECT_EQ(s_err_se_a1, 0u);
+        EXPECT_EQ(ui.display_config().overlay.toast_text == "NOT AVAILABLE IN EVENT BATTLE", true);
+        pad_raw = static_cast<uint16_t>(mem.read8(kPadBuf + 2u)) |
+                  (static_cast<uint16_t>(mem.read8(kPadBuf + 3u)) << 8);
+        pad_pressed = static_cast<uint16_t>(~pad_raw);
+        EXPECT_EQ((pad_pressed & bfe::PS2_BTN_SQUARE) == 0u, true);
+
+        // Pure ADV (event battle cleared): CROSS with no history shows "NO PREVIOUS LINE" without error SE
+        mem.write16(kMenuObj + 34u, 0u);
+        mem.write32(bfe::adv_addr::kBacklogUiPtr, 0u);
+        for (int f = 0; f < 2; ++f) {
+            EXPECT_EQ(bfe::try_invoke_hle(ctx, 0x001f7e78u), true); // 2 VSyncs without map draw clears flag
+        }
+        EXPECT_EQ(bfe::hle_is_event_battle_active(), false);
+
+        pad.buttons = 0;
+        ctx.set_u32(4, 0u); ctx.set_u32(5, 0u); ctx.set_u32(6, kPadBuf);
+        EXPECT_EQ(bfe::try_invoke_hle(ctx, 0x001fd0f0u), true);
+
+        pad.buttons = bfe::PS2_BTN_CROSS;
+        ctx.set_u32(4, 0u); ctx.set_u32(5, 0u); ctx.set_u32(6, kPadBuf);
+        EXPECT_EQ(bfe::try_invoke_hle(ctx, 0x001fd0f0u), true);
+        EXPECT_EQ(s_err_se_calls, 2); // unchanged: no error SE in pure ADV
+        EXPECT_EQ(ui.display_config().overlay.toast_text == "NO PREVIOUS LINE", true);
+
+        bfe::register_hle_hook(bfe::adv_addr::kFuncPlayBatSe, nullptr, "mock_play_bat_se");
+        bfe::register_hle_hook(0x0015d8a0u, nullptr, "mock_adv_menu_trigger");
+        bfe::reset_scene_detector_state();
+    }
 }
 
 void test_weapon_dev_chart_and_gotf_font() {
@@ -2447,6 +3101,7 @@ int main() {
     run_test("empty_vsync_frame_preserves_display", test_empty_vsync_frame_preserves_display);
     run_test("battle_pause_filter_widescreen_expansion", test_battle_pause_filter_widescreen_expansion);
     run_test("battle_open_combat_centering", test_battle_open_combat_centering);
+    run_test("adv_logout_voice_message_centering", test_adv_logout_voice_message_centering);
     run_test("adv_rewind_and_backlog_jump", test_adv_rewind_and_backlog_jump);
     run_test("adv_voice_continue", test_adv_voice_continue);
     run_test("adv_face_dst_alpha_and_battle_bg_tag", test_adv_face_dst_alpha_and_battle_bg_tag);

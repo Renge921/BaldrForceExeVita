@@ -117,6 +117,10 @@ public:
     float adv_scroll_y() const { return disp_.adv_scroll_y; }
     void set_adv_scroll_y(float y);
 
+    bool is_adv_skip_active() const { return adv_skip_active_; }
+    void set_adv_skip_active(bool active);
+    void cancel_adv_skip() { adv_skip_active_ = false; }
+
 private:
     std::string   config_path_;
     AppConfig     cfg_{};
@@ -126,6 +130,11 @@ private:
     int           select_hold_frames_ = 0;
     bool          select_hold_fired_  = false;
     bool          combo_latch_        = false;
+    bool          adv_skip_active_    = false;
+    bool          skip_combo_latch_   = false;
+    bool          skip_combo_toggled_ = false;
+    bool          skip_combo_suppress_r1_ = false;
+    bool          suppress_circle_until_release_ = false;
     SceneMode     prev_scene_        = SceneMode::Other;
     ConfirmResult confirm_result_    = ConfirmResult::None;
     int           confirmed_backlog_idx_ = -1;

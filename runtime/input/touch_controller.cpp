@@ -18,8 +18,8 @@ TouchAction TouchController::update(const TouchState& touch, SceneMode scene,
                                     bool backlog_open, bool touch_enabled) {
     TouchAction act{};
 
-    // Auto-cancel touch skip when leaving normal ADV text mode
-    if (scene != SceneMode::AdvNormal || !touch_enabled) {
+    // Auto-cancel skip when leaving normal ADV text mode
+    if (scene != SceneMode::AdvNormal || backlog_open) {
         skip_active_ = false;
     }
 

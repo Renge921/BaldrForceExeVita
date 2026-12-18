@@ -505,3 +505,73 @@
     - Linux 実ゲーム（16:9 モード＋`×` 巻き戻し後に `□` ボタン押下）の PNG キャプチャにて、修正前は幽霊枠が拡大残存していた症状が、修正後は枠・テキストとも完全に非表示となり背景のみ 16:9 表示されることを視覚確認。
     - `tests/cpu_tests.cpp` の `adv_rewind_and_backlog_jump` に、復元時のメッセージウィンドウ 4 種破棄・0 クリア検証および `AdvHideWindow` アニメーション待機検証を追加。
     - `./scripts/build-linux.sh` にて全 `cpu_tests` PASS (`0.42 sec`)、`./scripts/build-vita.sh` にて `build/vita/baldrforce-vita.vpk` (4.7M) の再ビルド成功を確認済み。
+- **バトルパート移動時の背景端の線（縦線・横線）不具合の根本修正**:
+  - **原因特定**:
+    1. **床タイルの `is_battle_bg` Z タグ未到達 (`runtime/src/hle_battle_wide.cpp`)**: `hle_battle_draw_map()` が 183 行で `func_0011ce28()` から読み出した Z 値を `ctx.f[20]` に退避した**後**で `kH3dCurZAddr` (`0x00518948`) に `+512.0f` を加算していたが、床タイル描画関数 `func_0010e188` / `func_0010f028` は引数 `$f14`（＝`ctx.f[20]`）を直接参照するため、床タイルの `verts[0].z` に `+512.0f` が一切付与されていなかった（実ゲーム実測で全バトルフレーム `bg_draws = 0`）。その結果、床タイルが依然として個別クアッド UV マッチングに落ち、左移動時は右端・下移動時は上端のクリップ/リサイズされるタイルのみ補間から外れて隣接タイルとの間に縦線・横線が生じていた。
+    2. **カメラ座標の欠落および H3D ダブルバッファ 1 フレーム遅延 (`runtime/vita/gxm_renderer.cpp`)**: `GxmRenderer::end_frame()` が `disp_cfg_` ではなく描画開始前スナップショット `frame_disp_cfg_` から `battle_cam_*` を参照していたため `battle_cam_valid` が毎フレーム `false` になっていた。さらに実測により、H3D のダブルバッファ描画キューにより `hle_battle_draw_map()` で記録したカメラ座標は 1 フレーム後の描画に対応し、ズーム演出中はカメラ差分とスクリーン上タイル移動量が一致しないことも判明。
+  - **修正内容**:
+    - **床タイル Z タグ修正 (`runtime/src/hle_battle_wide.cpp`)**: `kH3dCurZAddr` ではなく `ctx.f[20].f` に直接 `+512.0f` を付与するよう修正（`func_0010e188` / `func_0010f028` へ確実に伝播し、実ゲームバトルフレームで `bg_draws = 35..48` を確認）。
+    - **実頂点コンセンサスによる 60fps 背景スクロール算出 (`runtime/renderer/battle_bg_interp.h`, `runtime/vita/gxm_renderer.cpp`)**: 描画済み前/現フレームの `is_battle_bg` 床クアッド群の `(tex_key, UV, size)` 一致ペアから多数決で厳密なスクリーン空間移動量 `(bg_dx, bg_dy)` を算出する `compute_battle_bg_scroll_delta()`（`kMaxDelta = 64.0f`、ヒープ確保ゼロ）を新規実装し、`GxmRenderer::build_interpolated_verts()` に組み込んだ。H3D 1 フレーム遅延を構造的に解消し、カメラカットやズーム演出時は自動で安全にスキップする。あわせて `GxmRenderer::end_frame()` の `battle_cam_*` 参照も `disp_cfg_` 優先へ修正。
+  - **検証結果**:
+    - Linux 実ゲームイベントバトル区間（`VSync #4631..#4675`）の実測にて、通常スクロール全 18 フレームで `18/18`・`24/24`・`35/35` の全票一致・誤差 `0.000 px` で移動量を検出、ズーム・カメラカット区間 (`f=23..35`) は全フレーム安全に自動拒否されることを確認。
+    - `tests/cpu_tests.cpp` の `adv_face_dst_alpha_and_battle_bg_tag` に左移動（右端クリップ）・下移動（上端クリップ）・ズーム拒否・カメラカット拒否の単体テストを追加し、全 **28 / 28 スイート PASS** を確認。
+    - `./scripts/build-vita.sh` にて `build/vita/baldrforce-vita.vpk` の再ビルド成功を確認。
+- **ADV 顔パーツ横の黒い縦線（端数タイル UV オーバーラン）＆ イベントバトル中 L ボタンバックログ不具合の修正**:
+  - **原因特定**:
+    1. **ADV キャラクター顔パーツ横の黒い縦線 (`runtime/gs/gs_state.cpp`, `ALLPAC.MRG` 顔パーツ `*_00.BMP`)**:
+       - `ALLPAC.MRG` の全 1,297 顔パーツを解析し、64×64 タイル分割された端数タイル（例：`GOND1-1_00.BMP` `80×112` の `rem_w=16, rem_h=48`）のうち **1,226 件** で、有効領域外 (`x >= rem_w`, `y >= rem_h`) の `PSMT4HH` マスクに不透明 (`As=1.0`) パディングデータが残存していることを特定（カラーは黒 `(0,0,0)`）。
+       - H3D は PS2 GS の整数座標ラスタライズ前提で `u = [0.5625 .. W + 0.375]`, `v = [0.375 .. H + 0.1875]` を送信しているが、現代 GPU（GXM/OpenGL）の半整数座標ラスタライズ＋960×544 拡大では右端・下端ピクセルの UV がテクセル `W-1` 中心 (`W-0.5`) を約 `+0.375` 超過し、ハードウェア `CLAMP` の効かない `W < 64` の端数タイルで隣接パディング `x=W` (`As=1.0`) を約 37.5% バイリニア補間して背景を `0.625` 倍に暗くする黒い縦線（添付画像 `x=352` の実測比率 `0.614..0.644` と一致）が生じていた。
+    2. **ADV イベントバトルシーンでの L ボタン非バックログ挙動 (`runtime/src/hle_ps2sdk.cpp`)**:
+       - イベントバトル中でも `scene == SceneMode::AdvNormal` かつバックログボタン (`menu_obj` id=3) が有効であるにもかかわらず、`hle_scePadRead()` の L1 バックログ起動ブロック全体が `scene == SceneMode::AdvNormal && !ev_battle` でガードされていたため、L1 がネイティブバックログを起動せずゲーム本来の L1 処理へ素通りしていた。
+  - **修正内容**:
+    - **立ち絵・顔パーツ端数タイル UV クランプ (`runtime/gs/gs_state.cpp`)**: `clamp_stand_fractional_uvs()` を追加し、`submit_vu1_2d_strip()` / `submit_vu1_sprite()` の `tme && fst && is_stand_tag` 描画において端数タイル (`1 <= floor(max_u_px + 0.5) < tw` または `th`) の右端・下端 UV 上限を `(edge - 0.5) / tw`（有効最端テクセル中心）へクランプ。フルタイル (`64×64`) や非立ち絵描画には一切影響させずに全バックエンドでパディング滲みを完全に遮断。
+    - **イベントバトル中 L1 バックログ有効化 (`runtime/src/hle_ps2sdk.cpp`)**: `hle_scePadRead()` の `SceneMode::AdvNormal` 判定から `!ev_battle` を外し、イベントバトル中でも `L1` で `trigger_adv_menu_item(ctx, 3)`（バックログ）を起動・生 `L1` を押下中含め抑止するよう修正（`CROSS` 巻き戻しはバトル状態保護のため `!ev_battle` 限定を維持）。
+  - **検証結果**:
+    - `tests/cpu_tests.cpp` の `adv_face_dst_alpha_and_battle_bg_tag` に、端数顔タイル UV クランプ（`16.375/64 -> 15.5/64`, `48.1875/64 -> 47.5/64`, フルタイル/非立ち絵無変更）およびイベントバトル中 `L1` バックログ起動・押下中抑止の単体テストを追加し、`./scripts/build-linux.sh` および実ディスク資産込み `./build/linux-x86_64/cpu_tests` にて全 **28 / 28 スイート PASS**、Linux 実ゲーム 5,500 フレーム回帰を通過。
+    - `./scripts/build-vita.sh` にて `build/vita/baldrforce-vita.vpk` (4.7M) の再ビルド成功を確認。
+- **ADV 同一場面での巻き戻し暗転解消 ＆ ウィンドウ即時切替（シームレス巻き戻し）**:
+  - **原因特定 (`SLPM_659.04`: `func_0013b7b8`, `func_0013bca8`, `func_00139c70`, `func_0015fd20`)**:
+    - 従来の `AdvRewindManager::restore_by_backlog_index()` は常にゲーム本体のフルロード関数 `func_0013b7b8(998)` を呼び出していたため、同一場面内の 1 行巻き戻しでも毎回 (1) `func_0013bca8()` による 2 フレーム VSync / NOW LOADING フリップ、(2) `func_0013b220()` による背景の破棄・再ロード、(3) `func_00139c70(20)` による約 20 フレームの黒暗転トランジション (`vtable 0x003a6428`, `mode=0`) と `main_st == 8` 待機、(4) `L_0013c144` (`main_st == 9`) で新規生成される `CMessageWindow` の開きアニメーション (`state == 0`, 約 8 フレーム) が発生していた。
+  - **実装内容**:
+    - **同一場面判定 (`AdvRewindManager::can_seamless_restore`, `runtime/include/adv_rewind.h`, `runtime/src/adv_rewind.cpp`)**: ライブ `save_obj` (`*(0x00299cd8)`) とターゲットスナップショット `main_data` 間で背景 ID (`+9056` / `>= 0` かつ `kBgObjPtr != 0`)・背景サブ (`+9052`)・スクリプト名 (`+8628`, 32 B)・画面フェード／色オーバーレイフラグ (`+9044 == 0`, `+9045`, `+9046`, `+9050`) が一致するかを判定。場面が変わる場合のみ従来通り `func_0013b7b8(998)` の通常場面転換ロードを実行。
+    - **同一場面シームレス復元 (`AdvRewindManager::restore_seamless_same_scene`)**: 場面が変わらない場合は `func_0013bca8()`・背景再ロード・`func_00139c70(20)` 黒暗転をすべて省略し、前ボイス停止 (`0x0011c3f8`) → スロット 998 デシリアライズ (`0x00183a70`/`0x001837f8`) → スクリプト/バトル/BGM/ループ SE 同期 → 立ち絵 0..4 の差分同期（同一立ち絵維持・消失立ち絵の即時破棄・変更立ち絵のみ再生成＋`func_0013ac88` 即表示）を実行し、`main_st = 9` へ直接遷移。
+    - **メッセージウィンドウ即時全開 (`snap_open_windows_if_needed`, `hle_adv_msg_win_update` @ `0x0015fd20` in `runtime/src/hle_ps2sdk.cpp`)**: シームレス巻き戻し直後に生成された `CMessageWindow` の初回 `Update` 前にゲーム自身の即時全開経路 (`L_0015fda0`: `win+56=0, win+52=win+64, vtable[+80], win+60=1`) を適用し、1 フレームのウィンドウ枠抜け・開き直しアニメーションも完全解消。
+  - **検証結果**:
+    - Linux 実ゲーム 960×544 連続フレーム PNG キャプチャにて、場面転換を伴う行 (`VSync #1310`, `bg=641 -> -1`) は通常ロードへ分岐し、同一場面内 (`VSync #1420`, `bg=641 -> 641`) では暗転 0 フレーム・ウィンドウ枠抜け 0 フレームで即座に前のテキストへ巻き戻ることを視覚確認。
+    - `tests/cpu_tests.cpp` の `adv_rewind_and_backlog_jump` に同一場面判定・シームレス復元・立ち絵差分同期・ウィンドウ即時全開の単体テストを追加し、`./scripts/translate.sh` → `./scripts/build-linux.sh` にて全 **28 / 28 スイート PASS** (`0.42 sec`) を確認。
+    - `./scripts/build-vita.sh` にて `build/vita/baldrforce-vita.vpk` の再ビルド成功を確認。
+- **ADV イベントバトル「ログアウト（離脱）」等 `CVoiceMessageControler` 演出の中央寄せ・帯幅拡張修正 (`runtime/include/hle.h`, `runtime/src/hle_ps2sdk.cpp`, `tests/cpu_tests.cpp`)**:
+  - **原因特定 (`SLPM_659.04`: `CVoiceMessageControler` `0x0018a920`/`0x0018af90`, `CVoiceMessage` `0x0018a150`/`0x0018a5c0`, `CFlashLine` `0x0015ec28`)**:
+    - ログイン／ログアウト（離脱）／アボート／フリップ・フロップ／ドレイン／ムーブの共通演出クラス `CVoiceMessageControler`（`VoiceMessage.ani`）が 640px 幅基準（中心 `320`）で以下を描画していたため、848px 真のワイドスクリーン（イベントバトル／バトル中）ではロゴ全体が `104px` 左寄りになり、半透明の黒帯・上下フラッシュラインも画面右端手前 (`640px`) で途切れていた：
+      1. 緑の六角形パーツ 5 個 (`CVoiceMessage::Init` @ `0x0018a150`): `this+12 = (640 - 192)/2 + local_x - 32`
+      2. 「ログアウト / 離脱」テキストテクスチャ (`id=80`, `CVoiceMessageControler::Draw` @ `0x0018af90`): `.rodata` `0x003b5a84` (`220.0f`)
+      3. 上下の緑装飾パーツ (`func_00132ae8`, `part=1/2`): `x = 320`
+      4. 半透明の黒い横帯 (`func_00188090`): `x0 = 0, x1 = 640`
+      5. 上下の白いフラッシュライン 2 本 (`CFlashLine::Init` @ `0x0015ec28`): `(0,176)->(640,176)` / `(640,240)->(0,240)`
+  - **修正内容**:
+    - `g_battle_wide_active == true`（848px 真のワイドスクリーン有効時）にのみ、以下を適用（通常 640px 座標系シーンには影響させない）：
+      - `0x0018a5c0` (`hle_voice_msg_draw`): `CVoiceMessage::Draw` 実行中のみ `this+12` に `+104px` を一時加算して復元（登場・表示・消滅の 3 方向アニメすべてに追従）。
+      - `0x0018af90` (`hle_voice_msg_ctrl_draw`): `CVoiceMessageControler::Draw` 実行中のみ `0x003b5a84` を `+104.0f` (`220.0f -> 324.0f`) に一時更新、`0x00132ae8` (`hle_voice_msg_ani_draw`) で `x` に `+104px` (`320 -> 424`)、`0x00188090` (`hle_voice_msg_bar_rect`) で `x1 == 640 -> 848` へ拡張し、終了後に全復元・フック解除。
+      - `0x0018a920` (`hle_voice_msg_ctrl_init`): `CVoiceMessageControler::Init` 実行中のみ `0x0015ec28` (`hle_voice_msg_flash_line_init`) で `x == 640` 頂点を `848` へ一時拡張して復元。
+  - **検証結果**:
+    - `tests/cpu_tests.cpp` に `adv_logout_voice_message_centering` を追加し、`./scripts/translate.sh`（全 6 関数への HLE ガード注入確認）→ `./scripts/build-linux.sh` にて全 **29 / 29 スイート PASS** (`0.50 sec`) を確認。
+    - `./scripts/build-vita.sh` にて `build/vita/baldrforce-vita.vpk` (4.7M) の再ビルド成功を確認済み。
+- **ADV イベントバトルシーンでの巻き戻し／バックログジャンプ無効化 ＆ バトルコンボ上限エラーSE 再生 (`runtime/include/adv_rewind.h`, `runtime/src/hle_ps2sdk.cpp`, `tests/cpu_tests.cpp`)**:
+  - **方針**: 2D マップ・機体演出を含むイベントバトルシーンでは巻き戻し (`×`)・バックログジャンプ (`□`) を無効化し（純粋な ADV パートのみ有効、`L1` バックログ閲覧自体は継続可能）、無効シーンで該当ボタンが押された際にバトルパートのコンボ上限エラーと同じ SE とトースト通知を出す。
+  - **SE 特定 (`SLPM_659.04`)**: バトル自機コンボ判定 (`func_001bb870` / `func_001bdee0`) が次コンボ不可 (`func_001bac68 < 0`) 時に呼び出す `func_0012efe0(5, 0)`（バトル SE テーブル `0x00299218[5]` → `SE.MSH` `se_id = 12` `BEEP`）を `adv_addr::kFuncPlayBatSe` / `kBatSeComboLimit` として定義し、ゲスト関数経由で再生することでゲーム本体の SE 音量・ピッチ設定をそのまま反映。
+  - **実装内容**:
+    - `hle_notify_event_battle_map_drawn()` でイベントバトル突入時に `g_adv_rewind.clear()` を実行し、`g_event_battle_active == true` の間は `hle_adv_push_backlog()` および `hle_scePadRead()` のスナップショット記録を抑止（通常バトル突入時と同一ポリシー）。
+    - `hle_vsync()` で `scene == SceneMode::AdvModal`（バックログ／メニュー／選択肢表示中）の間は `g_event_battle_miss_frames` を進めずに `g_event_battle_active` を維持し、イベントバトル中に開いたバックログ画面でも確実にイベントバトル判定を保持（シーンクリア／ロード時の `hle_adv_clear_backlog_1/2` や `Battle`/`Other` 遷移時は即座に解除）。
+    - イベントバトル中の `AdvNormal`・`adv_choice` での `×` 押下、およびバックログ画面での `□` 押下時に、`play_event_battle_disabled_se(ctx)` (`func_0012efe0(5, 0)`) とトースト `"NOT AVAILABLE IN EVENT BATTLE"` を出し、該当ボタン入力を抑制。純粋 ADV パートの履歴なし／100 件上限超過時は現状どおりトーストのみ。
+  - **検証結果**:
+    - `tests/cpu_tests.cpp` にイベントバトル中の `×` 巻き戻し無効＋エラー SE＋トースト、バックログ中 3 VSync でのイベントバトル状態維持、`□` ジャンプ無効＋エラー SE＋トースト、および純粋 ADV 復帰後の非エラー SE 挙動の単体テストを追加。
+    - `./scripts/build-linux.sh` にて全 **29 / 29 スイート PASS** (`0.42 sec`)、`./scripts/build-vita.sh` にて `build/vita/baldrforce-vita.vpk` (4.7M) のビルド成功を確認。
+- **ADV `R + SELECT` スキップモードトグル（左スワイプ同等挙動）の実装 (`runtime/include/app_config.h`, `runtime/src/app_config.cpp`, `runtime/include/touch_controller.h`, `runtime/input/touch_controller.cpp`, `runtime/src/hle_ps2sdk.cpp`, `tests/cpu_tests.cpp`)**:
+  - **実装内容**:
+    - `R1` 単体押し（押している間のみスキップ）の従来挙動を維持したまま、通常 ADV テキスト表示中（`SceneMode::AdvNormal && !backlog_open`）に **`R + SELECT`** でスキップモード（`PS2_BTN_R1` 保持トグル＋`"SKIP MODE: ON"` / `"SKIP MODE: OFF"` トースト）を切り替えられるよう `AppUiController::process_pad_input()` を拡張。
+    - `ADV TOUCH CONTROLS` が `OFF` の場合でも有効とし、タッチ `ON` 時は `TouchController` の左スワイプ／画面タップとスキップ状態を相互同期（`hle_scePadRead()` で双方向同期）。
+    - スキップモード ON 中の解除経路として、再度の `R + SELECT` に加え、`○`（画面タップ同様に `CIRCLE` を離すまで消費して 1 行余計に送らず解除）、`△`（オート切替として `TRIANGLE` はゲームへ透過）、`L`（バックログ）、`×`（巻き戻し）、通常 ADV 離脱時の自動解除を実装。
+    - 競合対策として、`R + SELECT` コンボ中は `SELECT` 長押し（4:3 ⇔ 16:9 切替）を抑制し、`L + R + SELECT`（オーバーレイメニュー開閉）で `R + SELECT` が 1〜数フレーム先行した場合は直前のトグルを自動取り消し、解放時に `L` が先に離れても誤発火しないラッチ制御を実装。またスキップ OFF 直後は `R1` を離すまで物理 `R1` を抑止し即座に停止するよう制御。
+  - **検証結果**:
+    - `tests/cpu_tests.cpp` に `R1` 単体ホールド、`R1 + SELECT` トグル ON/OFF、`SELECT` 長押し非誤爆、`○`/`△` 解除、`L1 + R1 + SELECT` 先行／解放ズレ競合対策、非 ADV シーン自動解除、タッチ設定 `OFF` 時の保持およびタッチタップとの状態共有テストを追加。
+    - `./scripts/build-linux.sh` にて全単体テスト (`cpu_tests`) PASS (`0.44 sec`)、`./scripts/build-vita.sh` にて `build/vita/baldrforce-vita.vpk` (4.7M) のビルド成功を確認。`docs/manual.md` に操作説明を追記。

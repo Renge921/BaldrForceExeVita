@@ -2,6 +2,7 @@
 
 #include "renderer.h"
 #include "display_transform.h"
+#include "battle_bg_interp.h"
 #include "overlay_ui.h"
 #include "gotf_font.h"
 #include "weapon_chart.h"
@@ -574,9 +575,14 @@ public:
 #if BFE_HAS_COMPILED_GXM_SHADERS
         if (render_thread_running_) {
             GxmFramePacket& pkt = packets_[cur_pkt_idx_];
-            pkt.battle_cam_valid = frame_disp_cfg_.battle_cam_valid;
-            pkt.battle_cam_x     = frame_disp_cfg_.battle_cam_x;
-            pkt.battle_cam_y     = frame_disp_cfg_.battle_cam_y;
+            // battle_cam_* is populated during hle_battle_draw_map() and pushed into disp_cfg_
+            // by hle_vsync() right before end_frame() (after the first DMA kick has already
+            // locked frame_disp_cfg_). Read from disp_cfg_ first so the current frame's camera
+            // coordinates are never lost or delayed by 1 frame.
+            const bool cam_valid = disp_cfg_.battle_cam_valid || frame_disp_cfg_.battle_cam_valid;
+            pkt.battle_cam_valid = cam_valid;
+            pkt.battle_cam_x     = disp_cfg_.battle_cam_valid ? disp_cfg_.battle_cam_x : frame_disp_cfg_.battle_cam_x;
+            pkt.battle_cam_y     = disp_cfg_.battle_cam_valid ? disp_cfg_.battle_cam_y : frame_disp_cfg_.battle_cam_y;
             if (pkt.battle_cam_valid) {
                 const ScreenTransform2D btr =
                     compute_screen_transform(kVitaWidth, kVitaHeight, frame_disp_cfg_, true);
@@ -630,6 +636,7 @@ public:
             next.movie_h = 0;
             adv_ui_started_ = false;
             frame_disp_cfg_ = disp_cfg_;
+            frame_disp_cfg_.battle_cam_valid = false;
             if (tex_arena_cap_ > 0 && approx_arena_used_ > (tex_arena_cap_ * 13u) / 20u) {
                 next.reset_arena = true;
                 known_tex_clear();
@@ -1260,19 +1267,53 @@ private:
             return;
         }
 
-        // Compute coherent screen-space scroll vector for battle floor tilemaps.
+        // Compute coherent screen-space scroll vector for battle floor tilemaps directly from
+        // the rendered prev/cur floor quads (zero H3D 1-frame queue lag, auto-rejects zoom/cuts).
         // Battle floor tiles are dynamically split/clipped at viewport edges on every scroll step,
         // so per-quad UV matching causes edge-tile seams and block flicker. Instead, shift all
-        // previous and current battle-BG tiles by one exact camera delta so edges stay seamlessly covered.
+        // previous and current battle-BG tiles by one exact consensus delta so edges stay seamlessly covered.
         bool coherent_bg = false;
         float bg_dx = 0.0f, bg_dy = 0.0f;
-        if (pkt.battle_cam_valid && prev_battle_cam_valid_) {
-            float d_cam_x = static_cast<float>(pkt.battle_cam_x - prev_battle_cam_x_);
-            float d_cam_y = static_cast<float>(pkt.battle_cam_y - prev_battle_cam_y_);
-            bg_dx = -d_cam_x * pkt.battle_sx;
-            bg_dy = -d_cam_y * (448.0f / 480.0f) * pkt.battle_sy;
-            if (std::fabs(bg_dx) <= 96.0f && std::fabs(bg_dy) <= 96.0f) {
-                coherent_bg = true;
+        const GxmVertex* pv = prev_verts_.get();
+        {
+            constexpr size_t kMaxBgQuads = 128;
+            BattleBgQuad prev_bg_quads[kMaxBgQuads];
+            BattleBgQuad cur_bg_quads[kMaxBgQuads];
+            size_t prev_bg_n = 0;
+            size_t cur_bg_n = 0;
+            auto collect_bg_quads = [](const std::vector<GxmDrawCmd>& cmds,
+                                       const GxmVertex* verts, size_t verts_cnt,
+                                       BattleBgQuad* out, size_t& out_n) {
+                for (const auto& cmd : cmds) {
+                    if (!cmd.is_battle_bg || !cmd.textured) continue;
+                    if ((cmd.vtx_count % 6u) != 0 || cmd.vtx_start + cmd.vtx_count > verts_cnt) continue;
+                    for (size_t off = 0; off < cmd.vtx_count && out_n < kMaxBgQuads; off += 6u) {
+                        const GxmVertex* q = verts + cmd.vtx_start + off;
+                        float min_x = q[0].x, max_x = q[0].x;
+                        float min_y = q[0].y, max_y = q[0].y;
+                        float min_u = q[0].u, max_u = q[0].u;
+                        float min_v = q[0].v, max_v = q[0].v;
+                        for (int k = 1; k < 6; ++k) {
+                            if (q[k].x < min_x) min_x = q[k].x;
+                            if (q[k].x > max_x) max_x = q[k].x;
+                            if (q[k].y < min_y) min_y = q[k].y;
+                            if (q[k].y > max_y) max_y = q[k].y;
+                            if (q[k].u < min_u) min_u = q[k].u;
+                            if (q[k].u > max_u) max_u = q[k].u;
+                            if (q[k].v < min_v) min_v = q[k].v;
+                            if (q[k].v > max_v) max_v = q[k].v;
+                        }
+                        out[out_n++] = { cmd.tex_key, min_x, min_y, max_x - min_x, max_y - min_y,
+                                         min_u, min_v, max_u, max_v };
+                    }
+                }
+            };
+            collect_bg_quads(prev_cmds_, pv, prev_verts_count_, prev_bg_quads, prev_bg_n);
+            collect_bg_quads(pkt.cmds, pkt.verts.get(), n_cur, cur_bg_quads, cur_bg_n);
+            if (prev_bg_n > 0 && cur_bg_n > 0) {
+                coherent_bg = compute_battle_bg_scroll_delta(prev_bg_quads, prev_bg_n,
+                                                             cur_bg_quads, cur_bg_n,
+                                                             bg_dx, bg_dy);
             }
         }
         const bool shift_bg = coherent_bg && (std::fabs(bg_dx) > 0.01f || std::fabs(bg_dy) > 0.01f);
@@ -1283,7 +1324,6 @@ private:
         prev_quads_.clear();
 
         // Index previous frame non-BG quads (6-vertex sprites) by texture key + UV hash
-        const GxmVertex* pv = prev_verts_.get();
         for (const auto& cmd : prev_cmds_) {
             if (cmd.is_battle_bg) continue;
             if ((cmd.vtx_count % 6u) != 0 || cmd.vtx_start + cmd.vtx_count > prev_verts_count_) continue;

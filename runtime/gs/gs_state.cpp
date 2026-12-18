@@ -41,6 +41,32 @@ inline uint32_t csm1_clut_index(uint32_t idx) {
     return (idx & 0xE7u) | ((idx & 0x08u) << 1) | ((idx & 0x10u) >> 1);
 }
 
+// Clamp fractional right/bottom edge UVs of H3D 64x64 stand/face tiles so linear filtering
+// under half-pixel GPU rasterization (GXM/OpenGL) and 960x544 upscaling never samples into
+// the unused tile padding (which contains opaque mask data in most face-diff assets).
+inline void clamp_stand_fractional_uvs(GsVertex* verts, size_t count, int tw, int th) {
+    if (!verts || count == 0 || tw <= 1 || th <= 1) return;
+    float max_u = verts[0].u;
+    float max_v = verts[0].v;
+    for (size_t i = 1; i < count; ++i) {
+        if (verts[i].u > max_u) max_u = verts[i].u;
+        if (verts[i].v > max_v) max_v = verts[i].v;
+    }
+    const float max_u_px = max_u * static_cast<float>(tw);
+    const float max_v_px = max_v * static_cast<float>(th);
+    const int edge_u = static_cast<int>(std::floor(max_u_px + 0.5f));
+    const int edge_v = static_cast<int>(std::floor(max_v_px + 0.5f));
+    const bool clamp_u = (edge_u >= 1 && edge_u < tw);
+    const bool clamp_v = (edge_v >= 1 && edge_v < th);
+    if (!clamp_u && !clamp_v) return;
+    const float lim_u = clamp_u ? ((static_cast<float>(edge_u) - 0.5f) / static_cast<float>(tw)) : 1.0f;
+    const float lim_v = clamp_v ? ((static_cast<float>(edge_v) - 0.5f) / static_cast<float>(th)) : 1.0f;
+    for (size_t i = 0; i < count; ++i) {
+        if (clamp_u && verts[i].u > lim_u) verts[i].u = lim_u;
+        if (clamp_v && verts[i].v > lim_v) verts[i].v = lim_v;
+    }
+}
+
 } // namespace
 
 GsState::GsState()
@@ -2051,15 +2077,15 @@ bool GsState::submit_vu1_2d_strip(uint64_t gif_tag_lo, uint64_t gif_tag_hi,
 
     uint64_t tex_key = 0;
     bool modulate = true;
+    int tex_w = 1, tex_h = 1;
     float inv_w = 1.0f, inv_h = 1.0f;
     if (tme) {
-        int tw = 1, th = 1;
-        tex_key = ensure_texture_uploaded(ctxt, tw, th);
+        tex_key = ensure_texture_uploaded(ctxt, tex_w, tex_h);
         uint32_t tfx = static_cast<uint32_t>((tex0_[ctxt] >> 35) & 3u);
         modulate = (tfx == 0);
         if (fst) {
-            inv_w = 1.0f / static_cast<float>(tw);
-            inv_h = 1.0f / static_cast<float>(th);
+            inv_w = 1.0f / static_cast<float>(tex_w);
+            inv_h = 1.0f / static_cast<float>(tex_h);
         }
     }
 
@@ -2158,6 +2184,9 @@ bool GsState::submit_vu1_2d_strip(uint64_t gif_tag_lo, uint64_t gif_tag_hi,
     }
 
     if (out_n > 0) {
+        if (tme && fst && out_tris[0].z < -0.5f && out_tris[0].z > -1.5f) {
+            clamp_stand_fractional_uvs(out_tris, out_n, tex_w, tex_h);
+        }
         expand_battle_fullscreen_quad(out_tris, out_n, tme, widescreen_virt_w_);
         renderer_->draw_triangles(out_tris, out_n, tex_key, tme, modulate);
         stats_.draw_calls += n_draws_equiv;
@@ -2227,15 +2256,15 @@ bool GsState::submit_vu1_sprite(uint64_t gif_tag_lo, uint64_t gif_tag_hi,
 
     uint64_t tex_key = 0;
     bool modulate = true;
+    int tex_w = 1, tex_h = 1;
     float inv_w = 1.0f, inv_h = 1.0f;
     if (tme) {
-        int tw = 1, th = 1;
-        tex_key = ensure_texture_uploaded(ctxt, tw, th);
+        tex_key = ensure_texture_uploaded(ctxt, tex_w, tex_h);
         uint32_t tfx = static_cast<uint32_t>((tex0_[ctxt] >> 35) & 3u);
         modulate = (tfx == 0);
         if (fst) {
-            inv_w = 1.0f / static_cast<float>(tw);
-            inv_h = 1.0f / static_cast<float>(th);
+            inv_w = 1.0f / static_cast<float>(tex_w);
+            inv_h = 1.0f / static_cast<float>(tex_h);
         }
     }
 
@@ -2293,6 +2322,9 @@ bool GsState::submit_vu1_sprite(uint64_t gif_tag_lo, uint64_t gif_tag_hi,
     GsVertex br{ fx1, fy1, fz, u1, v1, 1.0f, cr, cg, cb, ca };
     GsVertex tri[6] = { tl, tr, br, tl, br, bl };
 
+    if (tme && fst && is_stand_tag) {
+        clamp_stand_fractional_uvs(tri, 6, tex_w, tex_h);
+    }
     expand_battle_fullscreen_quad(tri, 6, tme, widescreen_virt_w_);
     renderer_->draw_triangles(tri, 6, tex_key, tme, modulate);
     ++stats_.draw_calls;

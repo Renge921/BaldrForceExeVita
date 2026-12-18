@@ -192,18 +192,12 @@ L_001c216c:
     ctx.set_u32(20, ctx.u32(13) + static_cast<uint32_t>(16));
     ctx.set_u32(13, ee_r32_ram(_ram, (ctx.u32(29) + static_cast<uint32_t>(272))));
 
-    // Tag floor tilemap draws with +512.0f Z so GxmRenderer can apply coherent camera-delta 60fps scrolling
-    constexpr uint32_t kH3dCurZAddr = 0x00518948u;
+    // Tag floor tilemap draws with +512.0f Z so GxmRenderer can apply coherent camera-delta 60fps scrolling.
+    // Note: func_0010e188 and func_0010f028 take Z from $f14 (= ctx.f[20]), which was already loaded from
+    // func_0011ce28 above (line 183), NOT from kH3dCurZAddr directly. Tag ctx.f[20] directly.
     constexpr float kBattleBgZTagOffset = 512.0f;
-    if (is_full_battle_vp) {
-        uint32_t zb = ee_r32(_ram, _mem, kH3dCurZAddr);
-        float zf = 0.0f;
-        std::memcpy(&zf, &zb, sizeof(float));
-        if (zf < 384.0f) {
-            zf += kBattleBgZTagOffset;
-            std::memcpy(&zb, &zf, sizeof(float));
-            ee_w32(_ram, _mem, kH3dCurZAddr, zb);
-        }
+    if (is_full_battle_vp && ctx.f[20].f < 384.0f) {
+        ctx.f[20].f += kBattleBgZTagOffset;
     }
 
 L_001c2248:
@@ -540,16 +534,6 @@ L_001c25b8:
     }
 
 L_001c2610:
-    if (is_full_battle_vp) {
-        uint32_t zb = ee_r32(_ram, _mem, kH3dCurZAddr);
-        float zf = 0.0f;
-        std::memcpy(&zf, &zb, sizeof(float));
-        if (zf >= 384.0f) {
-            zf -= kBattleBgZTagOffset;
-            std::memcpy(&zb, &zf, sizeof(float));
-            ee_w32(_ram, _mem, kH3dCurZAddr, zb);
-        }
-    }
     ctx.set_u32(31, 0x001c2618u);
     ctx.f[21].u = ctx.u32(0);
     dispatch_indirect_call(ctx, 0x0011ce28u);

@@ -63,6 +63,16 @@ void hle_battle_draw_map(CpuContext& ctx);
 void hle_battle_open_combat_sprite(CpuContext& ctx);
 void hle_battle_open_combat_create(CpuContext& ctx);
 
+// Center ADV/event-battle VoiceMessage effects (LOGIN/LOGOUT/ABORT/FLIP-FLOP/DRAIN/MOVE)
+// and widen their horizontal backdrop bar & flash lines in 848px true widescreen.
+void hle_voice_msg_draw(CpuContext& ctx);
+void hle_voice_msg_ctrl_init(CpuContext& ctx);
+void hle_voice_msg_ctrl_draw(CpuContext& ctx);
+void hle_voice_msg_bar_rect(CpuContext& ctx);
+void hle_voice_msg_ani_draw(CpuContext& ctx);
+void hle_voice_msg_flash_line_init(CpuContext& ctx);
+void hle_set_battle_wide_active_for_test(bool active);
+
 // Notify runtime that func_001c2038 is rendering a full-height (480px) battle map
 // while in_battle == 0 (ADV embedded event battle), immediately engaging true widescreen.
 void hle_notify_event_battle_map_drawn(EeMemory* mem);

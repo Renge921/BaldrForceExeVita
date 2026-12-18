@@ -167,6 +167,9 @@ void AppUiController::set_scene_state(SceneMode mode, bool backlog_open, bool ev
     disp_.event_battle_active = ev_active;
     disp_.battle_widescreen = true;
     disp_.battle_virt_w = (mode == SceneMode::Battle || ev_active) ? kBattleWideVirtW : 640.0f;
+    if (mode != SceneMode::AdvNormal || backlog_open) {
+        adv_skip_active_ = false;
+    }
 }
 
 void AppUiController::toggle_adv_display_mode() {
@@ -235,6 +238,14 @@ void AppUiController::set_adv_scroll_y(float y) {
     disp_.adv_scroll_y = std::clamp(y, -1.0f, 1.0f);
 }
 
+void AppUiController::set_adv_skip_active(bool active) {
+    if (disp_.scene_mode != SceneMode::AdvNormal || disp_.adv_backlog_open) {
+        adv_skip_active_ = false;
+    } else {
+        adv_skip_active_ = active;
+    }
+}
+
 void AppUiController::tick_frame() {
     if (disp_.overlay.toast_frames > 0) {
         --disp_.overlay.toast_frames;
@@ -250,9 +261,19 @@ uint16_t AppUiController::process_pad_input(uint16_t raw_buttons) {
 
     // 1. L1 + R1 + SELECT opens/closes the lightweight overlay settings menu
     constexpr uint16_t kMenuCombo = PS2_BTN_L1 | PS2_BTN_R1 | PS2_BTN_SELECT;
+    constexpr uint16_t kSkipCombo = PS2_BTN_R1 | PS2_BTN_SELECT;
     if ((raw_buttons & kMenuCombo) == kMenuCombo) {
         if (!combo_latch_) {
             combo_latch_ = true;
+            // If R1+SELECT fired just before L1 was pressed in the same chord, undo that toggle
+            if (skip_combo_toggled_) {
+                adv_skip_active_ = !adv_skip_active_;
+                skip_combo_toggled_ = false;
+                disp_.overlay.toast_text.clear();
+                disp_.overlay.toast_frames = 0;
+            }
+            skip_combo_latch_ = true;
+            skip_combo_suppress_r1_ = true;
             if (disp_.overlay.chart_open) {
                 close_weapon_chart();
                 disp_.overlay.open = false;
@@ -269,6 +290,17 @@ uint16_t AppUiController::process_pad_input(uint16_t raw_buttons) {
         return 0; // Suppress combo from reaching the game
     } else {
         combo_latch_ = false;
+    }
+
+    if ((raw_buttons & kSkipCombo) != kSkipCombo) {
+        skip_combo_latch_ = false;
+        skip_combo_toggled_ = false;
+    }
+    if (!(raw_buttons & PS2_BTN_R1)) {
+        skip_combo_suppress_r1_ = false;
+    }
+    if (!(raw_buttons & PS2_BTN_CIRCLE)) {
+        suppress_circle_until_release_ = false;
     }
 
     // 1b. While weapon development chart is open, consume all controller input for tree navigation
@@ -394,11 +426,30 @@ uint16_t AppUiController::process_pad_input(uint16_t raw_buttons) {
         return 0;
     }
 
-    // 3. SELECT hold (30 frames = ~0.5s) in ADV toggles 4:3 <-> 16:9 immediately
+    const bool in_adv_normal =
+        (disp_.scene_mode == SceneMode::AdvNormal && !disp_.adv_backlog_open);
+    if (!in_adv_normal) {
+        adv_skip_active_ = false;
+    }
+
+    // 3. R1 + SELECT in normal ADV toggles Skip Mode (holds R1, same behavior as left swipe)
+    if (in_adv_normal && (raw_buttons & kSkipCombo) == kSkipCombo) {
+        if (!skip_combo_latch_) {
+            skip_combo_latch_ = true;
+            skip_combo_toggled_ = true;
+            skip_combo_suppress_r1_ = true;
+            adv_skip_active_ = !adv_skip_active_;
+            show_toast(adv_skip_active_ ? "SKIP MODE: ON" : "SKIP MODE: OFF", 60);
+        }
+        select_hold_frames_ = 0;
+        select_hold_fired_ = true;
+    }
+
+    // 4. SELECT hold (30 frames = ~0.5s) in ADV toggles 4:3 <-> 16:9 immediately
     bool in_adv_any = (disp_.scene_mode == SceneMode::AdvNormal ||
                        disp_.scene_mode == SceneMode::AdvHideWindow ||
                        disp_.scene_mode == SceneMode::AdvModal);
-    if (in_adv_any && (raw_buttons & PS2_BTN_SELECT)) {
+    if (in_adv_any && (raw_buttons & PS2_BTN_SELECT) && !(raw_buttons & PS2_BTN_R1)) {
         if (!select_hold_fired_) {
             ++select_hold_frames_;
             if (select_hold_frames_ >= 30) {
@@ -406,14 +457,43 @@ uint16_t AppUiController::process_pad_input(uint16_t raw_buttons) {
                 toggle_adv_display_mode();
             }
         }
-    } else {
+    } else if (!(raw_buttons & PS2_BTN_SELECT)) {
         select_hold_frames_ = 0;
         select_hold_fired_ = false;
+    } else {
+        select_hold_frames_ = 0;
     }
 
     uint16_t out = raw_buttons;
 
-    // 4. ADV 16:9 mode vertical scroll via D-Pad Up/Down (ONLY during normal text display, not event battle)
+    // Suppress raw R1/SELECT during R1+SELECT combo (and R1 until released after toggling)
+    if (skip_combo_latch_) {
+        out &= static_cast<uint16_t>(~(PS2_BTN_R1 | PS2_BTN_SELECT));
+    } else if (skip_combo_suppress_r1_) {
+        out &= static_cast<uint16_t>(~PS2_BTN_R1);
+    }
+
+    // Cancel active skip mode on CIRCLE (tap-equivalent: consumes CIRCLE) or TRIANGLE (auto toggle)
+    if (adv_skip_active_ && in_adv_normal) {
+        if (newly_pressed & PS2_BTN_CIRCLE) {
+            adv_skip_active_ = false;
+            suppress_circle_until_release_ = true;
+            show_toast("SKIP MODE: OFF", 60);
+        } else if (newly_pressed & PS2_BTN_TRIANGLE) {
+            adv_skip_active_ = false;
+            show_toast("SKIP MODE: OFF", 60);
+        }
+    }
+
+    if (suppress_circle_until_release_) {
+        out &= static_cast<uint16_t>(~PS2_BTN_CIRCLE);
+    }
+
+    if (adv_skip_active_ && in_adv_normal) {
+        out |= PS2_BTN_R1;
+    }
+
+    // 5. ADV 16:9 mode vertical scroll via D-Pad Up/Down (ONLY during normal text display, not event battle)
     if (cfg_.adv_display_mode == AdvDisplayMode::WIDE_16_9 &&
         !disp_.event_battle_active &&
         (disp_.scene_mode == SceneMode::AdvNormal || disp_.scene_mode == SceneMode::AdvHideWindow)) {

@@ -30,6 +30,7 @@ public:
     TouchAction update(const TouchState& touch, SceneMode scene, bool backlog_open, bool touch_enabled);
 
     bool is_skip_active() const { return skip_active_; }
+    void set_skip_active(bool active) { skip_active_ = active; }
     void cancel_skip() { skip_active_ = false; }
 
 private:
