@@ -15,7 +15,7 @@ class GotfSmallFont;
 class OverlayUiCanvas {
 public:
     static constexpr int kMenuW    = 480;
-    static constexpr int kMenuH    = 312;
+    static constexpr int kMenuH    = 384;
     static constexpr int kConfirmW = 420;
     static constexpr int kConfirmH = 160;
     static constexpr int kChartW   = 920;

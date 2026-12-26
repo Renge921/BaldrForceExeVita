@@ -575,3 +575,41 @@
   - **検証結果**:
     - `tests/cpu_tests.cpp` に `R1` 単体ホールド、`R1 + SELECT` トグル ON/OFF、`SELECT` 長押し非誤爆、`○`/`△` 解除、`L1 + R1 + SELECT` 先行／解放ズレ競合対策、非 ADV シーン自動解除、タッチ設定 `OFF` 時の保持およびタッチタップとの状態共有テストを追加。
     - `./scripts/build-linux.sh` にて全単体テスト (`cpu_tests`) PASS (`0.44 sec`)、`./scripts/build-vita.sh` にて `build/vita/baldrforce-vita.vpk` (4.7M) のビルド成功を確認。`docs/manual.md` に操作説明を追記。
+- **クロスルート既読テキスト管理・既読スキップ拡張 (`runtime/include/adv_read_text.h`, `runtime/src/adv_read_text.cpp`, `runtime/include/app_config.h`, `runtime/src/app_config.cpp`, `runtime/renderer/overlay_ui.{h,cpp}`, `runtime/vita/gxm_renderer.cpp`, `runtime/include/hle.h`, `runtime/src/hle_ps2sdk.cpp`, `tests/cpu_tests.cpp`)**:
+  - **ゲーム内部仕様の解析 (`SLPM_659.04`, `ALLPAC.MRG`)**:
+    - ゲーム本体の既読管理はシステムセーブデータ `0x0029cb44` (`0x00299d30 + 11796`, `int16_t[583]`) のシナリオ ID 別最大到達コマンド番号のみで判定され、既読スキップ許可 (`func_0013c640`) および既読マーク描画 (`CMessageWindow::Draw` @ `0x001601e0`) の双方が `cmd_idx < max_cmd[scenario_id]` を参照していることを確認（全スキップ設定は `0x0029cfe0 == 0`）。
+    - 全 259 シナリオ `.BIN`（591 シナリオ・22,755 セリフ）を解析し、別ルート間で同一セリフが `@v`（ボイス ID 6 文字）・`@f`（顔アイコン ID 最大 6 文字）のみ異なるケースが 476 件存在することを特定。
+  - **実装内容**:
+    - **ハイブリッド既読判定 DB (`AdvReadTextManager`, `saves/read_texts.dat` / `ux0:/data/baldrforce/saves/read_texts.dat`)**: Shift-JIS 2 バイト境界を保護しつつ `@v`/`@f`（最大 6 文字）を除去した正規化テキストについて、通常セリフ (`> 16` バイト) は単体ハッシュ一致、短いセリフ (`<= 16` バイト) は「直前も既読の流れ」かつ「前後ペアハッシュ一致」のハイブリッド判定を実装。
+    - **既存システムセーブ自動取り込み**: `0x0029cb44` のチェックサム変化時のみ、`DiscFs` (`ALLPAC.NAM`/`HED`/`MRG`) から対象 `.BIN` シナリオバイトコード（`cmd_id 83/84`）をパースして `cmd_idx <= max_cmd[sid]` のセリフを自動取り込み、`synced_max_cmd_[583]` を DB に永続化して次回以降の再読込を回避。
+    - **設定・オーバーレイ UI**: `AppConfig::cross_route_read_skip`（デフォルト `true`, `config.ini` キー `cross_route_read_skip`）を追加し、オーバーレイメニュー (`L + R + SELECT`) を 7 項目 (`kMenuH = 348`, インデックス 4: `CROSS-ROUTE SKIP`) へ拡張。
+    - **HLE フック統合・未読時自動停止**: `hle_adv_push_backlog` (`0x0013ae90`) で評価・記録（復元中 `main_st == 8/9` は記録・解除抑止）し、全スキップ以外で未読テキストに到達した際は UI / タッチ / ゲーム本体 (`0x002e2bc0`) のスキップトグルを自動解除して `"UNREAD TEXT - SKIP STOPPED"` を表示。`hle_adv_frame_step` (`0x0013c640`) および `hle_adv_msg_win_draw` (`0x001601e0`) でクロスルート既読時のみ `0x0029cb44` を一時的に満たし、終了後に元値（または実進行値）へ復元してシステムセーブ汚染を防止。
+  - **検証結果**:
+    - `./scripts/translate.sh` にて `func_0013c640` / `func_001601e0` への `try_invoke_hle` 注入を確認。
+    - `tests/cpu_tests.cpp` に `adv_cross_route_read_skip`（`@v`/`@f` 正規化と Shift-JIS 保護、ハイブリッド判定、保存・読込、合成バイトコード上限、未読スキップ停止、非汚染オーバーライド、実ディスク `sid=164` (`AYANE01.BIN`) 自動取り込み 29 件）を追加し、`./scripts/build-linux.sh && ./build/linux-x86_64/cpu_tests` にて全 **30 / 30 スイート PASS** を確認。
+    - `./scripts/build-vita.sh` にて `build/vita/baldrforce-vita.vpk` (4.7M) の再ビルド成功を確認。`docs/manual.md` を更新。
+  - **追補修正（初見テキストがスキップされる不具合の修正）**:
+    - **原因特定**: ゲーム本体の `func_0013cf18` がテキスト表示コマンド実行直前に `max_cmd[sid] = cmd_idx` を更新した直後に `hle_adv_push_backlog` が `sync_from_system_save()` を呼び出し、さらに `import_scenario_bytecode()` が `cmd_idx <= max_cmd_limit` で取り込んでいたため、今まさに初回表示される未読テキスト自身が `on_dialogue_shown()` の直前に既読 DB へ事前登録され、クロスルート既読と誤判定されてスキップされていた。
+    - **修正内容 (`runtime/include/adv_read_text.h`, `runtime/src/adv_read_text.cpp`, `runtime/src/hle_ps2sdk.cpp`, `tests/cpu_tests.cpp`)**:
+      - `import_scenario_bytecode()` の境界条件をゲーム本体の既読判定と同一の厳密未満 (`cmd_idx < max_cmd_limit`) へ修正。
+      - `hle_adv_push_backlog` から `sync_from_system_save()` 呼び出しを削除し、`hle_adv_frame_step` ではタイトル画面 (`sub_st == 19`) 以外の ADV プレイ中に現在進行中の `scenario_id` を `exclude_sid` として `.BIN` 自動取り込みから除外。
+      - 未読テキスト到達時にゲーム本体の当フレームスキップフラグ (`0x002e2bc1`) および `R1` ホールドフラグ (`0x002e2bea`) も即時クリアするよう強化。
+      - 既読 DB フォーマットバージョンを `kDbVersion = 2` に引き上げ、旧 v1 で誤登録された `read_texts.dat` を自動破棄してシステムセーブからクリーンに再構築するよう対応。
+    - **検証結果**: リグレッションテストを追加し、`./scripts/build-linux.sh && ./build/linux-x86_64/cpu_tests`（全 30 / 30 スイート PASS）および `./scripts/build-vita.sh` での VPK 再ビルドを確認。
+- **起動企業ロゴ 1 枚ずつスキップ・セーブ画面 2 倍速オプション・イベントバトルダイブ直後 16:9 対応**:
+  - **実装内容**:
+    - **起動企業ロゴの〇/×スキップ (`runtime/include/hle.h`, `runtime/src/hle_ps2sdk.cpp`)**: 起動シーケンス `func_00120700`（ステート `0x005194C8`, 白背景 `0x005194CA`, フェード `0x005194D0`）を HLE フック (`hle_boot_logo_step`) し、企業ロゴ表示中（CRI ADX: `7..9`, Alchemist: `10..12`, 戯画: `13..15`）に `〇` / `×` が押された際、ゲーム自身のフェードアウト終了経路 (`9`/`12`/`15`, `alpha=0`) へ遷移させることで 1 回押すごとに 1 枚ずつ安全にスキップできるよう実装（オーバーレイ表示中は無効）。
+    - **セーブ関係画面 2 倍速オプション (`runtime/include/app_config.h`, `runtime/src/app_config.cpp`, `runtime/renderer/overlay_ui.{h,cpp}`, `runtime/vita/gxm_renderer.cpp`, `runtime/src/hle_ps2sdk.cpp`)**: `AppConfig::fast_save_screen`（デフォルト `true`, `config.ini` キー `fast_save_screen`）を追加し、オーバーレイメニュー (`L1 + R1 + SELECT`) を 8 項目 (`kMenuH = 384`, インデックス 5: `FAST SAVE SCREEN`) へ拡張。`CSaveMenuControler` ポインタ `*(uint32_t*)0x002e290c != 0` の間、`hle_vsync()` で追加 VSync 待ち (`extra`) を `0` にして 30Hz → 60Hz（2 倍速）で動作するよう実装。
+    - **イベントバトルのダイブ直後からの 16:9 真のワイドスクリーン化 (`runtime/src/hle_ps2sdk.cpp`)**: ダイブ開始 (`func_001b1ca0`)〜降下・着地待ち (`func_001b1d38`) 中の `main_st` (`0x002e2ba8` = `11, 13, 14, 15` およびイベントバトル継続中の `12`) を `detect_game_scene()` で `SceneMode::AdvNormal` として扱うよう修正し、さらに `hle_notify_event_battle_map_drawn()` で初回フレームから `DisplayConfig` を即時再同期することで、着地前（ダイブ直後）から 16:9 真のワイドスクリーン表示を維持するよう改善。
+  - **検証結果**:
+    - `./scripts/translate.sh` にて `func_00120700` への `try_invoke_hle` 注入を確認。
+    - `tests/cpu_tests.cpp` の `app_config_and_ui_controller` を 8 項目メニューへ更新し、新規 `boot_logo_skip_fast_save_and_dive_wide` を追加。`./scripts/build-linux.sh && ./build/linux-x86_64/cpu_tests` にて全 **31 / 31 スイート PASS**、Linux 実ゲーム 700 フレーム回帰を通過。
+    - `./scripts/build-vita.sh` にて `build/vita/baldrforce-vita.vpk` (4.7M) の再ビルド成功を確認。`docs/manual.md` を更新。
+  - **追補修正（ダイブ直後が `SceneMode::Other` 時に 4:3 へ落ちる不具合の解消）**:
+    - **原因**: ダイブ直後のスクリプト演出待ち（`sub_st == 39` 等、または `g_in_adv_story == false` 状態での `sub_st == 0/1/3`）で `detect_game_scene()` が `SceneMode::Other` を返した際、`hle_vsync()` が `g_event_battle_active = false` に強制クリアし、`ev_battle` 判定・`AppUiController::set_scene_state()`・`is_adv_wide_bg_layer()` も `SceneMode::Other` を除外していたため、着地して ADV 会話へ移るまで 4:3（壁紙付き）のままになっていた。
+    - **修正内容 (`runtime/src/hle_ps2sdk.cpp`, `runtime/src/app_config.cpp`, `runtime/renderer/display_transform.h`, `tests/cpu_tests.cpp`)**: `hle_vsync()` での `SceneMode::Other` 強制クリアを撤廃し、`g_event_battle_active` が有効な間は `SceneMode::Battle` / `SceneMode::AdvModal` 以外（`SceneMode::Other` を含む）でイベントバトル真のワイドスクリーンを維持するよう統一。`tests/cpu_tests.cpp` に `SceneMode::Other` 下でのダイブ直後 16:9 変換テストを追加し、全 31 / 31 スイート PASS および `build/vita/baldrforce-vita.vpk` (4.7M) の再ビルドを確認。
+  - **追補拡張（セーブデータチェック処理・単独セーブ処理の 2 倍速対象追加 ＆ MC 通信ループ VSync 待機省略）**:
+    - **実装内容 (`runtime/include/hle.h`, `runtime/src/hle_ps2sdk.cpp`, `tests/cpu_tests.cpp`)**:
+      - `hle_is_save_screen_active()` の対象に、単独セーブ／MC 確認ダイアログ (`0x002e2950 != 0`) および起動直後のメモリーカードチェック・システムデータ読込区間（`*(0x00256180) == 0` かつ `0x005194C8` が `0..5` または `16..33`、企業ロゴ `6..15` は除外）を追加し、`FAST SAVE SCREEN` ON 時に 2 倍速（60Hz）化。
+      - メモリーカード非同期通信完了待ちループ `func_00122550` を `hle_mc_wait_loop` でラップし、`fast_save_screen == true` の実行中は `hle_vsync()` の実 VSync 待ち＆スワップを省略（最大 120 回の上限ガード付き、VBlank INTC 発火と `CMemCardMgr::Update()` は正規通り実行）することで、セーブデータチェック・セーブ処理そのものをさらに高速化。
+    - **検証結果**: `./scripts/translate.sh` → `./scripts/build-linux.sh && ./build/linux-x86_64/cpu_tests`（全 31 / 31 スイート PASS）→ Linux 実ゲーム 700 フレーム起動回帰 → `./scripts/build-vita.sh`（`build/vita/baldrforce-vita.vpk`, 4.7M）を確認。

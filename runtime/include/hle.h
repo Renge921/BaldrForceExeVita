@@ -14,6 +14,7 @@ class AudioMixer;
 class DiscFs;
 class AppUiController;
 class TouchController;
+class AdvReadTextManager;
 enum class SceneMode : int;
 
 struct HleConfig {
@@ -96,5 +97,22 @@ void hle_sync_display_config_before_draw(EeMemory* mem);
 // until the next voice starts (while still stopping on scene teardown / backlog close).
 bool hle_should_suppress_adv_voice_stop(bool voice_continue, uint32_t return_addr);
 void hle_adv_stop_voice(CpuContext& ctx);
+
+// Cross-route read-text skip helpers & manager access (for unit tests)
+AdvReadTextManager& hle_adv_read_text_manager();
+void hle_adv_push_backlog(CpuContext& ctx);
+void hle_adv_frame_step(CpuContext& ctx);
+void hle_adv_msg_win_draw(CpuContext& ctx);
+
+// Boot company logo skip (func_00120700): skips one logo per CIRCLE/CROSS press
+// (CRI ADX -> Alchemist -> GIGA -> Title/OP) via the game's own fade-out transition states.
+bool hle_try_skip_boot_logo_state(EeMemory* mem, uint16_t newly_pressed);
+void hle_boot_logo_step(CpuContext& ctx);
+
+// Returns true when any save/load screen, standalone save dialog, or boot MC check is active.
+bool hle_is_save_screen_active(EeMemory* mem);
+
+// Fast-forward wrapper for MC async wait loop (func_00122550) when fast_save_screen is enabled.
+void hle_mc_wait_loop(CpuContext& ctx);
 
 } // namespace bfe

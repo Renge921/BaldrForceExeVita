@@ -144,24 +144,28 @@ void OverlayUiCanvas::render_menu(const DisplayConfig& disp, const AppConfig& cf
     fill_rect(buf, kMenuW, kMenuH, 2, 34, kMenuW - 2, 36, kCyanDim);
     draw_text(buf, kMenuW, kMenuH, 16, 11, "BALDR FORCE VITA SETTINGS", kCyan, 2);
 
-    const char* labels[6] = {
+    const char* labels[8] = {
         "ADV DISPLAY MODE",
         "ADV TOUCH CONTROLS",
         "4:3 WALLPAPER",
         "VOICE CONTINUE",
+        "CROSS-ROUTE SKIP",
+        "FAST SAVE SCREEN",
         "WEAPON DEV CHART",
         "CLOSE MENU"
     };
-    std::string vals[6] = {
+    std::string vals[8] = {
         cfg.adv_display_mode == AdvDisplayMode::WIDE_16_9 ? "< 16:9 WIDE >" : "< 4:3 FIT >",
         cfg.touch_enabled ? "< ON >" : "< OFF >",
         cfg.wallpaper_enabled ? "< ON >" : "< OFF >",
         cfg.voice_continue ? "< ON >" : "< OFF >",
+        cfg.cross_route_read_skip ? "< ON >" : "< OFF >",
+        cfg.fast_save_screen ? "< ON (2X) >" : "< OFF >",
         "[ OPEN ]",
         ""
     };
 
-    for (int i = 0; i < 6; ++i) {
+    for (int i = 0; i < 8; ++i) {
         int ry = 54 + i * 36;
         bool sel = (disp.overlay.cursor == i);
         if (sel) {

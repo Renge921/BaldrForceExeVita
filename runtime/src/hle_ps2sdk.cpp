@@ -2,6 +2,7 @@
 #include "app_config.h"
 #include "weapon_chart.h"
 #include "adv_rewind.h"
+#include "adv_read_text.h"
 #include "disc_fs.h"
 #include "gs_state.h"
 #include "vif1_vu1.h"
@@ -700,9 +701,13 @@ bool g_event_battle_seen_this_frame = false;
 bool g_event_battle_active = false;
 int  g_event_battle_miss_frames = 0;
 bool g_frame_disp_synced = false;
+bool g_in_mc_fast_wait = false;
+int  g_mc_fast_wait_skips = 0;
 
-AdvRewindManager g_adv_rewind;
+AdvRewindManager   g_adv_rewind;
+AdvReadTextManager g_adv_read_text;
 uint16_t         g_prev_adv_raw_buttons = 0;
+uint16_t         g_prev_boot_logo_buttons = 0;
 int              g_backlog_close_pulse_frames = 0;
 bool             g_suppress_cross_until_release = false;
 
@@ -733,8 +738,11 @@ void reset_scene_detector_state() {
     g_event_battle_active = false;
     g_event_battle_miss_frames = 0;
     g_frame_disp_synced = false;
+    g_in_mc_fast_wait = false;
+    g_mc_fast_wait_skips = 0;
     g_adv_rewind.clear();
     g_prev_adv_raw_buttons = 0;
+    g_prev_boot_logo_buttons = 0;
     g_backlog_close_pulse_frames = 0;
     g_suppress_cross_until_release = false;
 }
@@ -835,6 +843,16 @@ void detect_game_scene(EeMemory* mem, SceneMode& out_mode, bool& out_backlog) {
             out_mode = SceneMode::AdvNormal;
         } else {
             out_mode = SceneMode::Other;
+        }
+    } else if (main_st == 11u || main_st == 13u || main_st == 14u || main_st == 15u ||
+               (main_st == 12u && g_event_battle_active)) {
+        // Event battle entry / dive-in descent & landing wait (func_001b1aa8 / func_001b1ca0 / func_001b1d38).
+        // Keep SceneMode::AdvNormal so event-battle true widescreen activates immediately on dive-in
+        // rather than staying 4:3 with pillarbox wallpaper until the unit lands (main_st -> 0).
+        if (sel_ptr != 0u || mod_ptr != 0u) {
+            out_mode = SceneMode::AdvModal;
+        } else {
+            out_mode = SceneMode::AdvNormal;
         }
     } else {
         g_in_adv_story = false;
@@ -971,7 +989,10 @@ void hle_adv_trans_d58(CpuContext& ctx) {
 }
 
 // Wrap func_0013ae90 (push_backlog) to capture an in-memory ADV state snapshot aligned 1:1
-// with every backlog dialogue entry (max 100 entries, ~7 MiB).
+// with every backlog dialogue entry (max 100 entries, ~7 MiB), and to evaluate/record
+// cross-route read-text status (stopping active skip mode on genuinely unread lines).
+} // namespace
+
 void hle_adv_push_backlog(CpuContext& ctx) {
     static RecompFunc s_orig = nullptr;
     if (!s_orig) s_orig = lookup_recomp_func(adv_addr::kFuncPushBacklog);
@@ -981,6 +1002,51 @@ void hle_adv_push_backlog(CpuContext& ctx) {
     std::string text;
     if (ctx.mem && str_ptr >= 0x00100000u && str_ptr < EeMemory::MAIN_RAM_SIZE) {
         text = ctx.mem->read_cstr(str_ptr, 1024u);
+    }
+
+    if (ctx.mem) {
+        const uint32_t main_st  = ctx.mem->read32(adv_addr::kMainState);
+        const bool is_restoring = (main_st == 8u || main_st == 9u);
+        const uint32_t save_obj = ctx.mem->read32(adv_addr::kSaveObjPtr);
+        uint32_t scenario_id = 0xFFFFFFFFu;
+        uint32_t cmd_idx     = 0u;
+        bool native_read     = false;
+        if (save_obj != 0u && save_obj + adv_read_addr::kSaveOffCmdIdx + 4u <= EeMemory::MAIN_RAM_SIZE) {
+            scenario_id = ctx.mem->read32(save_obj + adv_read_addr::kSaveOffScenarioId);
+            cmd_idx     = ctx.mem->read32(save_obj + adv_read_addr::kSaveOffCmdIdx);
+            if (scenario_id < adv_read_addr::kScenarioCount) {
+                const int16_t max_cmd = static_cast<int16_t>(
+                    ctx.mem->read16(adv_read_addr::kSysReadMaxArray + scenario_id * 2u));
+                native_read = (static_cast<int32_t>(cmd_idx) < static_cast<int32_t>(max_cmd));
+            }
+        }
+
+        const bool cross_enabled = g_hle_cfg.ui ? g_hle_cfg.ui->config().cross_route_read_skip : true;
+        DialogueEvalResult eval = g_adv_read_text.on_dialogue_shown(
+            voice_id, text, scenario_id, cmd_idx, native_read, cross_enabled, !is_restoring);
+
+        if (!is_restoring && !eval.effective_read) {
+            const int16_t skip_all_cfg =
+                static_cast<int16_t>(ctx.mem->read16(adv_read_addr::kSysSkipAllConfig));
+            // 0 = Skip All (game option), non-0 = Read Only
+            if (skip_all_cfg != 0) {
+                const bool ui_was_skip    = (g_hle_cfg.ui && g_hle_cfg.ui->is_adv_skip_active());
+                const bool touch_was_skip = (g_hle_cfg.touch && g_hle_cfg.touch->is_skip_active());
+                const bool game_was_skip  = (ctx.mem->read8(adv_addr::kSkipToggleFlag) != 0u);
+                // Immediately clear active in-frame skip flags so the newly displayed unread line
+                // cannot be skipped through on the same frame.
+                ctx.mem->write8(0x002e2bc1u, 0u);
+                ctx.mem->write8(adv_addr::kSkipHoldFlag, 0u);
+                if (ui_was_skip || touch_was_skip || game_was_skip) {
+                    if (g_hle_cfg.ui) g_hle_cfg.ui->cancel_adv_skip();
+                    if (g_hle_cfg.touch) g_hle_cfg.touch->cancel_skip();
+                    ctx.mem->write8(adv_addr::kSkipToggleFlag, 0u);
+                    if (g_hle_cfg.ui) {
+                        g_hle_cfg.ui->show_toast("UNREAD TEXT - SKIP STOPPED", 60);
+                    }
+                }
+            }
+        }
     }
 
     register_hle_hook(adv_addr::kFuncPushBacklog, nullptr, "adv_push_backlog");
@@ -1000,6 +1066,7 @@ void hle_adv_clear_backlog_1(CpuContext& ctx) {
     if (s_orig) s_orig(ctx);
     register_hle_hook(adv_addr::kFuncClearLog1, hle_adv_clear_backlog_1, "adv_clear_backlog_1");
     g_adv_rewind.clear();
+    g_adv_read_text.on_scene_reset();
     g_event_battle_active = false;
     g_event_battle_miss_frames = 0;
 }
@@ -1011,9 +1078,104 @@ void hle_adv_clear_backlog_2(CpuContext& ctx) {
     if (s_orig) s_orig(ctx);
     register_hle_hook(adv_addr::kFuncClearLog2, hle_adv_clear_backlog_2, "adv_clear_backlog_2");
     g_adv_rewind.clear();
+    g_adv_read_text.on_scene_reset();
     g_event_battle_active = false;
     g_event_battle_miss_frames = 0;
 }
+
+// Wrap func_0013c640 (ADV frame step) to temporarily satisfy the game's native
+// cmd_idx < max_cmd[scenario_id] read-check when the current line is known read across routes,
+// without permanently polluting the system save's max_cmd_index array.
+void hle_adv_frame_step(CpuContext& ctx) {
+    if (ctx.mem) {
+        // Exclude the currently playing scenario from .BIN auto-import while in ADV gameplay
+        // so freshly reached unread lines are never pre-imported as read. On the title screen
+        // (sub_st == 19) or before save_obj is initialized, all 583 scenarios are synced.
+        uint32_t exclude_sid = 0xFFFFFFFFu;
+        const uint32_t sub_st   = ctx.mem->read32(adv_addr::kSubState);
+        const uint32_t save_obj = ctx.mem->read32(adv_addr::kSaveObjPtr);
+        if (sub_st != 19u && save_obj != 0u &&
+            save_obj + adv_read_addr::kSaveOffCmdIdx + 4u <= EeMemory::MAIN_RAM_SIZE) {
+            exclude_sid = ctx.mem->read32(save_obj + adv_read_addr::kSaveOffScenarioId);
+        }
+        g_adv_read_text.sync_from_system_save(ctx.mem, g_disc_fs, exclude_sid);
+    }
+
+    const bool cross_enabled = g_hle_cfg.ui ? g_hle_cfg.ui->config().cross_route_read_skip : true;
+    bool overridden = false;
+    uint32_t ov_sid = 0;
+    int32_t ov_cmd_idx = 0;
+    int16_t ov_orig_max = 0;
+    uint32_t ov_addr = 0;
+
+    if (g_adv_read_text.should_override_native_read(ctx.mem, cross_enabled)) {
+        const uint32_t save_obj = ctx.mem->read32(adv_addr::kSaveObjPtr);
+        ov_sid     = ctx.mem->read32(save_obj + adv_read_addr::kSaveOffScenarioId);
+        ov_cmd_idx = static_cast<int32_t>(ctx.mem->read32(save_obj + adv_read_addr::kSaveOffCmdIdx));
+        ov_addr    = adv_read_addr::kSysReadMaxArray + ov_sid * 2u;
+        ov_orig_max = static_cast<int16_t>(ctx.mem->read16(ov_addr));
+        if (ov_cmd_idx >= static_cast<int32_t>(ov_orig_max)) {
+            const int32_t temp_max = std::min<int32_t>(32767, ov_cmd_idx + 1);
+            ctx.mem->write16(ov_addr, static_cast<uint16_t>(static_cast<int16_t>(temp_max)));
+            overridden = true;
+        }
+    }
+
+    static RecompFunc s_orig = nullptr;
+    if (!s_orig) s_orig = lookup_recomp_func(adv_read_addr::kFuncAdvStep);
+    register_hle_hook(0x0013c640u, nullptr, "adv_frame_step");
+    if (s_orig) s_orig(ctx);
+    register_hle_hook(0x0013c640u, hle_adv_frame_step, "adv_frame_step");
+
+    if (overridden && ctx.mem) {
+        const uint32_t save_obj = ctx.mem->read32(adv_addr::kSaveObjPtr);
+        int32_t restore_max = static_cast<int32_t>(ov_orig_max);
+        if (save_obj != 0u && save_obj + adv_read_addr::kSaveOffCmdIdx + 4u <= EeMemory::MAIN_RAM_SIZE) {
+            const uint32_t after_sid = ctx.mem->read32(save_obj + adv_read_addr::kSaveOffScenarioId);
+            if (after_sid == ov_sid) {
+                const int32_t after_cmd = static_cast<int32_t>(ctx.mem->read32(save_obj + adv_read_addr::kSaveOffCmdIdx));
+                if (after_cmd > ov_cmd_idx && after_cmd > restore_max) {
+                    restore_max = std::min<int32_t>(32767, after_cmd);
+                }
+            }
+        }
+        ctx.mem->write16(ov_addr, static_cast<uint16_t>(static_cast<int16_t>(restore_max)));
+    }
+}
+
+// Wrap CMessageWindow::Draw (func_001601e0) to show the native "READ" indicator when the
+// current line is known read across routes, restoring system save data immediately afterward.
+void hle_adv_msg_win_draw(CpuContext& ctx) {
+    const bool cross_enabled = g_hle_cfg.ui ? g_hle_cfg.ui->config().cross_route_read_skip : true;
+    bool overridden = false;
+    int16_t ov_orig_max = 0;
+    uint32_t ov_addr = 0;
+
+    if (g_adv_read_text.should_override_native_read(ctx.mem, cross_enabled)) {
+        const uint32_t save_obj = ctx.mem->read32(adv_addr::kSaveObjPtr);
+        const uint32_t ov_sid     = ctx.mem->read32(save_obj + adv_read_addr::kSaveOffScenarioId);
+        const int32_t  ov_cmd_idx = static_cast<int32_t>(ctx.mem->read32(save_obj + adv_read_addr::kSaveOffCmdIdx));
+        ov_addr     = adv_read_addr::kSysReadMaxArray + ov_sid * 2u;
+        ov_orig_max = static_cast<int16_t>(ctx.mem->read16(ov_addr));
+        if (ov_cmd_idx >= static_cast<int32_t>(ov_orig_max)) {
+            const int32_t temp_max = std::min<int32_t>(32767, ov_cmd_idx + 1);
+            ctx.mem->write16(ov_addr, static_cast<uint16_t>(static_cast<int16_t>(temp_max)));
+            overridden = true;
+        }
+    }
+
+    static RecompFunc s_orig = nullptr;
+    if (!s_orig) s_orig = lookup_recomp_func(adv_read_addr::kFuncMsgWinDraw);
+    register_hle_hook(0x001601e0u, nullptr, "adv_msg_win_draw");
+    if (s_orig) s_orig(ctx);
+    register_hle_hook(0x001601e0u, hle_adv_msg_win_draw, "adv_msg_win_draw");
+
+    if (overridden && ctx.mem) {
+        ctx.mem->write16(ov_addr, static_cast<uint16_t>(ov_orig_max));
+    }
+}
+
+namespace {
 
 // Wrap CMessageWindow::Update (0x0015fd20) so that right after a seamless same-scene rewind,
 // the recreated message window snaps directly from state 0 (opening) to state 1 (fully open)
@@ -1182,15 +1344,25 @@ void hle_battle_set_gauge_pos(CpuContext& ctx) {
 // --- libgraph / VSync HLE ---
 void hle_vsync(CpuContext& ctx) {
     ++g_hle_stats.hle_call_count;
+    if (g_in_mc_fast_wait && g_mc_fast_wait_skips < 120) {
+        ++g_mc_fast_wait_skips;
+        g_pending_extra_vsyncs = 0;
+        hle_fire_vblank_intc(ctx);
+        ctx.set_s32(2, static_cast<int32_t>((g_hle_stats.vsync_count + static_cast<uint64_t>(g_mc_fast_wait_skips)) & 1u));
+        return;
+    }
     int extra = g_pending_extra_vsyncs;
     g_pending_extra_vsyncs = 0;
 
     if (g_hle_cfg.ui && ctx.mem) {
+        if (g_hle_cfg.ui->config().fast_save_screen && hle_is_save_screen_active(ctx.mem)) {
+            extra = 0;
+        }
         SceneMode scene = SceneMode::Other;
         bool backlog_open = false;
         detect_game_scene(ctx.mem, scene, backlog_open);
 
-        if (scene == SceneMode::Battle || scene == SceneMode::Other) {
+        if (scene == SceneMode::Battle) {
             g_event_battle_active = false;
             g_event_battle_miss_frames = 0;
         } else if (g_event_battle_seen_this_frame) {
@@ -1205,7 +1377,7 @@ void hle_vsync(CpuContext& ctx) {
         g_event_battle_seen_this_frame = false;
 
         const bool ev_battle =
-            g_event_battle_active && (scene == SceneMode::AdvNormal || scene == SceneMode::AdvHideWindow);
+            g_event_battle_active && scene != SceneMode::Battle && scene != SceneMode::AdvModal;
         g_hle_cfg.ui->set_scene_state(scene, backlog_open, ev_battle);
         g_hle_cfg.ui->tick_frame();
         sync_battle_widescreen_viewport(ctx.mem, scene == SceneMode::Battle || ev_battle);
@@ -1259,6 +1431,8 @@ void hle_adv_stop_voice(CpuContext& ctx) {
         register_hle_hook(0x0011c3f8u, nullptr, "adv_stop_voice");
         s_orig(ctx);
         register_hle_hook(0x0011c3f8u, hle_adv_stop_voice, "adv_stop_voice");
+    register_hle_hook(0x00120700u, hle_boot_logo_step, "boot_logo_step");
+    register_hle_hook(0x00122550u, hle_mc_wait_loop, "mc_wait_loop");
         return;
     }
 
@@ -1452,6 +1626,104 @@ void hle_notify_event_battle_map_drawn(EeMemory* mem) {
     sync_battle_widescreen_viewport(mem, true);
     if (g_hle_cfg.vif) g_hle_cfg.vif->set_widescreen_width(kBattleWideVirtW);
     if (g_hle_cfg.gs)  g_hle_cfg.gs->set_widescreen_width(kBattleWideVirtW);
+    if (g_hle_cfg.ui && !g_hle_cfg.ui->display_config().event_battle_active) {
+        g_frame_disp_synced = false;
+        hle_sync_display_config_before_draw(mem);
+    }
+}
+
+bool hle_is_save_screen_active(EeMemory* mem) {
+    if (!mem) return false;
+    // 1. Save/Load menu controller (CSaveMenuControler @ 0x002e290c)
+    uint32_t save_ctrl = mem->read32(0x002e290cu);
+    if (save_ctrl >= 0x00100000u && save_ctrl < EeMemory::MAIN_RAM_SIZE) {
+        return true;
+    }
+    // 2. Standalone save/MC message dialog (0x002e2950, e.g. system save after config/clear)
+    uint32_t mc_dlg = mem->read32(0x002e2950u);
+    if (mc_dlg >= 0x00100000u && mc_dlg < EeMemory::MAIN_RAM_SIZE) {
+        return true;
+    }
+    // 3. Boot memory card check & system data load sequence (func_00120700, before boot_done @ 0x00256180)
+    //    Exclude company logos (states 6..15) so logo pacing remains normal while MC check/load runs at 2x.
+    if (mem->read32(0x00256180u) == 0u) {
+        uint16_t boot_st = mem->read16(0x005194C8u);
+        if (boot_st <= 5u || (boot_st >= 16u && boot_st <= 33u)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void hle_mc_wait_loop(CpuContext& ctx) {
+    const bool fast = (g_hle_cfg.ui != nullptr) && g_hle_cfg.ui->config().fast_save_screen;
+    const bool prev_fast = g_in_mc_fast_wait;
+    const int  prev_skips = g_mc_fast_wait_skips;
+    if (fast) {
+        g_in_mc_fast_wait = true;
+        g_mc_fast_wait_skips = 0;
+    }
+
+    static RecompFunc s_orig = nullptr;
+    if (!s_orig) s_orig = lookup_recomp_func(0x00122550u);
+    register_hle_hook(0x00122550u, nullptr, "mc_wait_loop");
+    if (s_orig) s_orig(ctx);
+    register_hle_hook(0x00122550u, hle_mc_wait_loop, "mc_wait_loop");
+
+    g_in_mc_fast_wait = prev_fast;
+    g_mc_fast_wait_skips = prev_skips;
+}
+
+bool hle_try_skip_boot_logo_state(EeMemory* mem, uint16_t newly_pressed) {
+    if (!mem) return false;
+    if ((newly_pressed & (PS2_BTN_CIRCLE | PS2_BTN_CROSS)) == 0u) return false;
+
+    constexpr uint32_t kLogoStateAddr   = 0x005194C8u; // uint16_t (0x00520000 - 27448)
+    constexpr uint32_t kLogoWhiteBgAddr = 0x005194CAu; // uint16_t (0x00520000 - 27446)
+    constexpr uint32_t kLogoAlphaAddr   = 0x005194D0u; // float    (0x00520000 - 27440)
+
+    const uint16_t st = mem->read16(kLogoStateAddr);
+    if (st >= 7u && st <= 9u) {
+        // Logo 1 (CRI ADX): jump to end of fade-out (state 9, alpha=0) so func_00120700 loads Logo 2 (Alchemist)
+        mem->write16(kLogoWhiteBgAddr, 1u);
+        mem->write32(kLogoAlphaAddr, 0u);
+        mem->write16(kLogoStateAddr, 9u);
+        return true;
+    }
+    if (st >= 10u && st <= 12u) {
+        // Logo 2 (Alchemist): jump to end of fade-out (state 12, alpha=0) so func_00120700 loads Logo 3 (GIGA)
+        mem->write32(kLogoAlphaAddr, 0u);
+        mem->write16(kLogoStateAddr, 12u);
+        return true;
+    }
+    if (st >= 13u && st <= 15u) {
+        // Logo 3 (GIGA): jump to end of fade-out (state 15, alpha=0) so func_00120700 frees slot 9 & enters state 34
+        mem->write16(kLogoWhiteBgAddr, 0u);
+        mem->write32(kLogoAlphaAddr, 0u);
+        mem->write16(kLogoStateAddr, 15u);
+        return true;
+    }
+    return false;
+}
+
+void hle_boot_logo_step(CpuContext& ctx) {
+    if (ctx.mem && g_hle_cfg.input) {
+        g_hle_cfg.input->poll();
+        const uint16_t raw = g_hle_cfg.input->get_pad(0).buttons;
+        const bool overlay_open = g_hle_cfg.ui && g_hle_cfg.ui->is_any_overlay_open();
+        const uint16_t newly_pressed = overlay_open ? 0u : static_cast<uint16_t>(raw & ~g_prev_boot_logo_buttons);
+        g_prev_boot_logo_buttons = raw;
+        if (hle_try_skip_boot_logo_state(ctx.mem, newly_pressed)) {
+            std::printf("[HLE] Boot logo skipped at VSync #%lu\n",
+                        static_cast<unsigned long>(g_hle_stats.vsync_count));
+        }
+    }
+
+    static RecompFunc s_orig = nullptr;
+    if (!s_orig) s_orig = lookup_recomp_func(0x00120700u);
+    register_hle_hook(0x00120700u, nullptr, "boot_logo_step");
+    if (s_orig) s_orig(ctx);
+    register_hle_hook(0x00120700u, hle_boot_logo_step, "boot_logo_step");
 }
 
 void hle_set_battle_camera(int32_t cam_x, int32_t cam_y) {
@@ -1469,7 +1741,7 @@ void hle_sync_display_config_before_draw(EeMemory* mem) {
     detect_game_scene(mem, scene, backlog_open);
 
     const bool ev_battle =
-        g_event_battle_active && (scene == SceneMode::AdvNormal || scene == SceneMode::AdvHideWindow);
+        g_event_battle_active && scene != SceneMode::Battle && scene != SceneMode::AdvModal;
     g_hle_cfg.ui->set_scene_state(scene, backlog_open, ev_battle);
     sync_battle_widescreen_viewport(mem, scene == SceneMode::Battle || ev_battle);
 
@@ -1531,7 +1803,7 @@ void hle_scePadRead(CpuContext& ctx) {
         bool backlog_open = false;
         detect_game_scene(ctx.mem, scene, backlog_open);
         const bool ev_battle =
-            g_event_battle_active && (scene == SceneMode::AdvNormal || scene == SceneMode::AdvHideWindow);
+            g_event_battle_active && scene != SceneMode::Battle && scene != SceneMode::AdvModal;
         g_hle_cfg.ui->set_scene_state(scene, backlog_open, ev_battle);
 
         const uint16_t raw_buttons = ps.buttons;
@@ -1784,6 +2056,7 @@ void hle_notify_vsync(int extra_vsyncs) {
     if (g_hle_cfg.vif) {
         g_hle_cfg.vif->wait_dma_idle();
     }
+    g_adv_read_text.tick_vsync();
     g_frame_disp_synced = false;
     ++g_hle_stats.vsync_count;
     if (g_hle_cfg.audio) {
@@ -2089,6 +2362,7 @@ void hle_init(const HleConfig& cfg) {
     g_cdst_cur_lsn = 0;
     g_pending_extra_vsyncs = 0;
     reset_scene_detector_state();
+    g_adv_read_text.init(cfg.save_root + "/read_texts.dat");
 
     clear_hle_hooks();
     hle_reset_kernel_state();
@@ -2197,6 +2471,8 @@ void hle_init(const HleConfig& cfg) {
     register_hle_hook(0x00119860u, hle_cstream_play_se, "CStream_PlaySe");
     register_hle_hook(0x00119b18u, hle_cstream_stop_se, "CStream_StopSe");
     register_hle_hook(0x0011c3f8u, hle_adv_stop_voice, "adv_stop_voice");
+    register_hle_hook(0x00120700u, hle_boot_logo_step, "boot_logo_step");
+    register_hle_hook(0x00122550u, hle_mc_wait_loop, "mc_wait_loop");
     register_hle_hook(0x001042a0u, hle_h3d_submit_quad, "h3d_submit_quad");
     register_hle_hook(0x00104aa8u, hle_h3d_submit_quad_zoom, "h3d_submit_quad_zoom");
     register_hle_hook(0x00139d58u, hle_adv_trans_d58, "adv_trans_d58");
@@ -2205,8 +2481,10 @@ void hle_init(const HleConfig& cfg) {
     register_hle_hook(0x0013ae90u, hle_adv_push_backlog, "adv_push_backlog");
     register_hle_hook(0x0013af58u, hle_adv_clear_backlog_1, "adv_clear_backlog_1");
     register_hle_hook(0x0013b150u, hle_adv_clear_backlog_2, "adv_clear_backlog_2");
+    register_hle_hook(0x0013c640u, hle_adv_frame_step, "adv_frame_step");
     register_hle_hook(0x0014e500u, hle_adv_transition_draw, "adv_transition_draw");
     register_hle_hook(0x0015fd20u, hle_adv_msg_win_update, "adv_msg_win_update");
+    register_hle_hook(0x001601e0u, hle_adv_msg_win_draw, "adv_msg_win_draw");
     register_hle_hook(0x0017e670u, hle_adv_draw_stand, "adv_draw_stand");
     register_hle_hook(0x0017e960u, hle_adv_stand_change, "adv_stand_change");
     register_hle_hook(0x0018a5c0u, hle_voice_msg_draw, "voice_msg_draw");
@@ -2248,6 +2526,10 @@ void hle_init(const HleConfig& cfg) {
     register_hle_hook(0x0023b564u, hle_memcpy, "memcpy");
     register_hle_hook(0x0023b614u, hle_memmove, "memmove");
     register_hle_hook(0x0023b718u, hle_memset, "memset");
+}
+
+AdvReadTextManager& hle_adv_read_text_manager() {
+    return g_adv_read_text;
 }
 
 } // namespace bfe

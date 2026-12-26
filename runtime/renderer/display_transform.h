@@ -41,6 +41,9 @@ inline bool is_adv_wide_bg_layer(const GsVertex* verts, size_t count,
     }
 
     if (disp.scene_mode == SceneMode::AdvHideWindow) return true;
+    if (disp.event_battle_active && disp.scene_mode == SceneMode::Other) {
+        return true;
+    }
     if (disp.scene_mode != SceneMode::AdvNormal) {
         return false;
     }

@@ -2395,7 +2395,9 @@ private:
                                (static_cast<uint64_t>(app_cfg_.battle_widescreen ? 1 : 0) << 1) |
                                (static_cast<uint64_t>(app_cfg_.touch_enabled ? 1 : 0) << 2) |
                                (static_cast<uint64_t>(app_cfg_.wallpaper_enabled ? 1 : 0) << 3) |
-                               (static_cast<uint64_t>(app_cfg_.voice_continue ? 1 : 0) << 4) | 0x10000ull;
+                               (static_cast<uint64_t>(app_cfg_.voice_continue ? 1 : 0) << 4) |
+                               (static_cast<uint64_t>(app_cfg_.cross_route_read_skip ? 1 : 0) << 5) |
+                               (static_cast<uint64_t>(app_cfg_.fast_save_screen ? 1 : 0) << 6) | 0x10000ull;
                 if (sig != menu_sig_ || menu_tex_key_ == 0 || !known_tex_contains(menu_tex_key_)) {
                     menu_sig_ = sig;
                     menu_tex_key_ = 0xBEEF000000020000ull + (++wp_gen_);

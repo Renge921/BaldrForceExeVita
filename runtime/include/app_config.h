@@ -24,7 +24,9 @@ struct AppConfig {
     bool           touch_enabled     = true;
     bool           battle_widescreen = true;
     bool           wallpaper_enabled = true;
-    bool           voice_continue    = false;
+    bool           voice_continue        = false;
+    bool           cross_route_read_skip = true;
+    bool           fast_save_screen      = true;
     std::string    wallpaper_path;
 
     bool load(const std::string& path);
@@ -33,7 +35,7 @@ struct AppConfig {
 
 struct OverlayMenuState {
     bool        open = false;
-    int         cursor = 0; // 0: ADV Display, 1: ADV Touch, 2: 4:3 Wallpaper, 3: Voice Continue, 4: Weapon Chart, 5: Close
+    int         cursor = 0; // 0: ADV Display, 1: ADV Touch, 2: 4:3 Wallpaper, 3: Voice Continue, 4: Cross-Route Skip, 5: Fast Save Screen, 6: Weapon Chart, 7: Close
     bool        confirm_open = false;
     int         confirm_cursor = 0; // 0: OK, 1: CANCEL
     int         confirm_backlog_idx = -1;

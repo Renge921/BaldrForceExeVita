@@ -7,6 +7,7 @@
 #include "input.h"
 #include "app_config.h"
 #include "adv_rewind.h"
+#include "adv_read_text.h"
 #include "touch_controller.h"
 #include "gs_state.h"
 #include "vif1_vu1.h"
@@ -1225,6 +1226,8 @@ void test_app_config_and_ui_controller() {
         cfg.battle_widescreen = true;
         cfg.wallpaper_enabled = false;
         cfg.voice_continue = true;
+        cfg.cross_route_read_skip = false;
+        cfg.fast_save_screen = false;
         cfg.wallpaper_path = "ux0:/data/baldrforce/wallpaper.png";
         EXPECT_EQ(cfg.save(cfg_path), true);
 
@@ -1235,6 +1238,8 @@ void test_app_config_and_ui_controller() {
         EXPECT_EQ(loaded.battle_widescreen, true);
         EXPECT_EQ(loaded.wallpaper_enabled, false);
         EXPECT_EQ(loaded.voice_continue, true);
+        EXPECT_EQ(loaded.cross_route_read_skip, false);
+        EXPECT_EQ(loaded.fast_save_screen, false);
         EXPECT_EQ(loaded.wallpaper_path == "ux0:/data/baldrforce/wallpaper.png", true);
     }
 
@@ -1263,10 +1268,32 @@ void test_app_config_and_ui_controller() {
     EXPECT_EQ(ui.process_pad_input(0), 0u);
     EXPECT_EQ(ui.process_pad_input(bfe::PS2_BTN_CIRCLE), 0u);
     EXPECT_EQ(ui.config().voice_continue, true);
-    // Navigate down to item 4 (WEAPON DEV CHART), open with CIRCLE, switch tab, close with CROSS
+    EXPECT_EQ(ui.config().cross_route_read_skip, true);
+    // Navigate down to item 4 (CROSS-ROUTE SKIP) and toggle OFF -> ON with CIRCLE
     EXPECT_EQ(ui.process_pad_input(0), 0u);
     EXPECT_EQ(ui.process_pad_input(bfe::PS2_BTN_DOWN), 0u);
     EXPECT_EQ(ui.display_config().overlay.cursor, 4);
+    EXPECT_EQ(ui.process_pad_input(0), 0u);
+    EXPECT_EQ(ui.process_pad_input(bfe::PS2_BTN_CIRCLE), 0u);
+    EXPECT_EQ(ui.config().cross_route_read_skip, false);
+    EXPECT_EQ(ui.process_pad_input(0), 0u);
+    EXPECT_EQ(ui.process_pad_input(bfe::PS2_BTN_CIRCLE), 0u);
+    EXPECT_EQ(ui.config().cross_route_read_skip, true);
+    // Navigate down to item 5 (FAST SAVE SCREEN, default ON) and toggle OFF -> ON with CIRCLE
+    EXPECT_EQ(ui.config().fast_save_screen, true);
+    EXPECT_EQ(ui.process_pad_input(0), 0u);
+    EXPECT_EQ(ui.process_pad_input(bfe::PS2_BTN_DOWN), 0u);
+    EXPECT_EQ(ui.display_config().overlay.cursor, 5);
+    EXPECT_EQ(ui.process_pad_input(0), 0u);
+    EXPECT_EQ(ui.process_pad_input(bfe::PS2_BTN_CIRCLE), 0u);
+    EXPECT_EQ(ui.config().fast_save_screen, false);
+    EXPECT_EQ(ui.process_pad_input(0), 0u);
+    EXPECT_EQ(ui.process_pad_input(bfe::PS2_BTN_CIRCLE), 0u);
+    EXPECT_EQ(ui.config().fast_save_screen, true);
+    // Navigate down to item 6 (WEAPON DEV CHART), open with CIRCLE, switch tab, close with CROSS
+    EXPECT_EQ(ui.process_pad_input(0), 0u);
+    EXPECT_EQ(ui.process_pad_input(bfe::PS2_BTN_DOWN), 0u);
+    EXPECT_EQ(ui.display_config().overlay.cursor, 6);
     EXPECT_EQ(ui.process_pad_input(0), 0u);
     EXPECT_EQ(ui.process_pad_input(bfe::PS2_BTN_CIRCLE), 0u);
     EXPECT_EQ(ui.is_chart_open(), true);
@@ -1278,10 +1305,10 @@ void test_app_config_and_ui_controller() {
     EXPECT_EQ(ui.process_pad_input(bfe::PS2_BTN_CROSS), 0u);
     EXPECT_EQ(ui.is_chart_open(), false);
     EXPECT_EQ(ui.is_menu_open(), true);
-    // Navigate down to item 5 (CLOSE MENU) and close with CIRCLE
+    // Navigate down to item 7 (CLOSE MENU) and close with CIRCLE
     EXPECT_EQ(ui.process_pad_input(0), 0u);
     EXPECT_EQ(ui.process_pad_input(bfe::PS2_BTN_DOWN), 0u);
-    EXPECT_EQ(ui.display_config().overlay.cursor, 5);
+    EXPECT_EQ(ui.display_config().overlay.cursor, 7);
     EXPECT_EQ(ui.process_pad_input(0), 0u);
     EXPECT_EQ(ui.process_pad_input(bfe::PS2_BTN_CIRCLE), 0u);
     EXPECT_EQ(ui.is_menu_open(), false);
@@ -3068,6 +3095,358 @@ void test_weapon_dev_chart_and_gotf_font() {
     }
 }
 
+void test_adv_cross_route_read_skip() {
+    // 1. Normalization: strips ASCII @v/@f tags without breaking Shift-JIS 2-byte chars (e.g. 0x81 0x40 full-width space)
+    {
+        const std::string raw1 = "@v541002@f1A0301\x81\x40Test dialogue line A";
+        const std::string raw2 = "@v657002@f1A0326\x81\x40Test dialogue line A";
+        const std::string n1 = bfe::AdvReadTextManager::normalize_dialogue_text(raw1);
+        const std::string n2 = bfe::AdvReadTextManager::normalize_dialogue_text(raw2);
+        EXPECT_EQ(n1 == n2, true);
+        EXPECT_EQ(n1 == std::string("\x81\x40Test dialogue line A"), true);
+        // Unknown @ tag (e.g. ruby @r) stays intact
+        const std::string raw_ruby = "@v100001@rAB@CD@EF";
+        EXPECT_EQ(bfe::AdvReadTextManager::normalize_dialogue_text(raw_ruby) == "@rAB@CD@EF", true);
+    }
+
+    // 2. Hybrid matching: normal line matches across routes; short line only matches after read line + pair hit
+    {
+        bfe::AdvReadTextManager mgr;
+        mgr.reset();
+
+        const std::string long_a_r1 = "@v100001@f1A0101Long dialogue line shared across routes.";
+        const std::string long_a_r2 = "@v900001@f1A0202Long dialogue line shared across routes.";
+        const std::string short_ok  = "OK...";
+        const std::string unseen_long = "@v100005Totally new unseen line in route 2.";
+
+        // Route 1 reads long_a -> short_ok (native_read=false initially, recorded into DB)
+        auto r1 = mgr.on_dialogue_shown(0, long_a_r1, 10, 1, false, true, true);
+        EXPECT_EQ(r1.effective_read, false);
+        EXPECT_EQ(r1.is_short, false);
+        auto r2 = mgr.on_dialogue_shown(0, short_ok, 10, 2, false, true, true);
+        EXPECT_EQ(r2.effective_read, false);
+        EXPECT_EQ(r2.is_short, true);
+
+        // Route 2 starts a brand-new unseen scene containing the same short line -> MUST NOT skip
+        mgr.on_scene_reset();
+        auto u1 = mgr.on_dialogue_shown(0, unseen_long, 20, 1, false, true, true);
+        EXPECT_EQ(u1.effective_read, false);
+        auto u2 = mgr.on_dialogue_shown(0, short_ok, 20, 2, false, true, true);
+        EXPECT_EQ(u2.cross_read, false);
+        EXPECT_EQ(u2.effective_read, false);
+
+        // Route 2 reaches the shared scene (different @v/@f tags) -> long_a then short_ok BOTH match
+        mgr.on_scene_reset();
+        auto c1 = mgr.on_dialogue_shown(0, long_a_r2, 21, 1, false, true, true);
+        EXPECT_EQ(c1.cross_read, true);
+        EXPECT_EQ(c1.effective_read, true);
+        auto c2 = mgr.on_dialogue_shown(0, short_ok, 21, 2, false, true, true);
+        EXPECT_EQ(c2.cross_read, true);
+        EXPECT_EQ(c2.effective_read, true);
+
+        // Unseen line right after a read line -> MUST NOT skip
+        auto c3 = mgr.on_dialogue_shown(0, "@v999999Fresh branch dialogue line here.", 21, 3, false, true, true);
+        EXPECT_EQ(c3.effective_read, false);
+
+        // Persistence roundtrip
+        const std::string db_path = "logs/test_read_texts.dat";
+        std::error_code ec;
+        std::filesystem::remove(db_path, ec);
+        EXPECT_EQ(mgr.save(db_path), true);
+
+        bfe::AdvReadTextManager loaded;
+        loaded.init(db_path);
+        EXPECT_EQ(loaded.line_count(), mgr.line_count());
+        EXPECT_EQ(loaded.pair_count(), mgr.pair_count());
+        auto l1 = loaded.on_dialogue_shown(0, long_a_r2, 30, 1, false, true, false);
+        EXPECT_EQ(l1.cross_read, true);
+        auto l2 = loaded.on_dialogue_shown(0, short_ok, 30, 2, false, true, false);
+        EXPECT_EQ(l2.cross_read, true);
+        // When cross_route_enabled is false, cross_read does NOT turn effective_read on
+        auto l3 = loaded.on_dialogue_shown(0, long_a_r2, 31, 1, false, false, false);
+        EXPECT_EQ(l3.effective_read, false);
+        std::filesystem::remove(db_path, ec);
+    }
+
+    // 3. Synthetic bytecode importer honors max_cmd_limit
+    {
+        std::vector<uint8_t> code;
+        auto push_op = [&](uint16_t op, uint32_t param) {
+            code.push_back(static_cast<uint8_t>(op & 0xFF));
+            code.push_back(static_cast<uint8_t>((op >> 8) & 0xFF));
+            for (int i = 0; i < 4; ++i) {
+                code.push_back(static_cast<uint8_t>((param >> (i * 8)) & 0xFF));
+            }
+        };
+        auto push_str = [&](const std::string& s) {
+            uint32_t len = static_cast<uint32_t>(s.size() + 1);
+            push_op(11, len);
+            code.insert(code.end(), s.begin(), s.end());
+            code.push_back(0);
+        };
+        // cmd 1: text line 1 (cmd_idx=1 < max_cmd_limit=2 -> imported)
+        push_op(12, 0); push_op(12, 1); push_str("@v100001Synthetic imported line number one.");
+        push_op(1024 + 83, 3); push_op(8, 0xFFFFFFFFu);
+        // cmd 2: text line 2 (cmd_idx=2 == max_cmd_limit=2 -> strictly less fails, must NOT be imported)
+        push_op(12, 0); push_op(12, 1); push_str("@v200002Synthetic excluded line number two.");
+        push_op(1024 + 83, 3); push_op(8, 0xFFFFFFFFu);
+
+        bfe::AdvReadTextManager mgr;
+        size_t added = mgr.import_scenario_bytecode(code.data(), code.size(), 2);
+        EXPECT_EQ(added, 1u);
+        EXPECT_EQ(mgr.on_dialogue_shown(1, "Synthetic imported line number one.", 5, 1, false, true, false).cross_read, true);
+        EXPECT_EQ(mgr.on_dialogue_shown(1, "Synthetic excluded line number two.", 5, 2, false, true, false).cross_read, false);
+    }
+
+    // 4. HLE integration: skip-stop on unread text + non-polluting temporary override
+    {
+        bfe::EeMemory mem;
+        bfe::AppUiController ui;
+        bfe::TouchController touch;
+        const std::string tmp_cfg = "logs/test_cross_skip_cfg.ini";
+        const std::string tmp_db  = "logs/test_cross_skip_saves/read_texts.dat";
+        std::error_code ec;
+        std::filesystem::remove_all("logs/test_cross_skip_saves", ec);
+        ui.init(tmp_cfg, "assets/wallpaper.png");
+        ui.set_scene_state(bfe::SceneMode::AdvNormal, false);
+
+        bfe::HleConfig hcfg;
+        hcfg.save_root = "logs/test_cross_skip_saves";
+        hcfg.ui = &ui;
+        hcfg.touch = &touch;
+        bfe::hle_init(hcfg);
+
+        bfe::CpuContext ctx;
+        ctx.mem = &mem;
+        constexpr uint32_t kSaveObj = 0x00400000u;
+        constexpr uint32_t kStrAddr = 0x00410000u;
+        mem.write32(bfe::adv_addr::kSaveObjPtr, kSaveObj);
+        mem.write32(bfe::adv_addr::kMainState, 0u);
+        mem.write16(bfe::adv_read_addr::kSysSkipAllConfig, 1u); // Read-only skip mode
+
+        // Record line on scenario 10
+        mem.write32(kSaveObj + bfe::adv_read_addr::kSaveOffScenarioId, 10u);
+        mem.write32(kSaveObj + bfe::adv_read_addr::kSaveOffCmdIdx, 3u);
+        mem.write16(bfe::adv_read_addr::kSysReadMaxArray + 10u * 2u, 0u);
+        const char* shared_msg = "@v100001Shared dialogue line for HLE test.";
+        for (size_t i = 0; shared_msg[i]; ++i) mem.write8(kStrAddr + static_cast<uint32_t>(i), static_cast<uint8_t>(shared_msg[i]));
+        mem.write8(kStrAddr + static_cast<uint32_t>(std::strlen(shared_msg)), 0u);
+        ctx.set_u32(4, 2u);
+        ctx.set_u32(5, kStrAddr);
+        bfe::hle_adv_push_backlog(ctx);
+
+        // Start skip mode across UI, touch, and game flags; hit unread line on scenario 20 -> all cancelled
+        ui.set_adv_skip_active(true);
+        touch.set_skip_active(true);
+        mem.write8(bfe::adv_addr::kSkipToggleFlag, 1u);
+        mem.write8(0x002e2bc1u, 1u);
+        mem.write8(bfe::adv_addr::kSkipHoldFlag, 1u);
+        mem.write32(kSaveObj + bfe::adv_read_addr::kSaveOffScenarioId, 20u);
+        mem.write32(kSaveObj + bfe::adv_read_addr::kSaveOffCmdIdx, 5u);
+        const char* unread_msg = "@v200001Completely unread dialogue line here.";
+        for (size_t i = 0; unread_msg[i]; ++i) mem.write8(kStrAddr + static_cast<uint32_t>(i), static_cast<uint8_t>(unread_msg[i]));
+        mem.write8(kStrAddr + static_cast<uint32_t>(std::strlen(unread_msg)), 0u);
+        ctx.set_u32(4, 2u);
+        ctx.set_u32(5, kStrAddr);
+        bfe::hle_adv_push_backlog(ctx);
+        EXPECT_EQ(ui.is_adv_skip_active(), false);
+        EXPECT_EQ(touch.is_skip_active(), false);
+        EXPECT_EQ(mem.read8(bfe::adv_addr::kSkipToggleFlag), 0u);
+        EXPECT_EQ(mem.read8(0x002e2bc1u), 0u);
+        EXPECT_EQ(mem.read8(bfe::adv_addr::kSkipHoldFlag), 0u);
+
+        // Now hit shared line on scenario 20 (with different @v tag) while skip is active -> stays active, override arms
+        ui.set_adv_skip_active(true);
+        mem.write8(bfe::adv_addr::kSkipToggleFlag, 1u);
+        mem.write32(kSaveObj + bfe::adv_read_addr::kSaveOffCmdIdx, 6u);
+        mem.write16(bfe::adv_read_addr::kSysReadMaxArray + 20u * 2u, 2u);
+        const char* shared_msg_r2 = "@v900099Shared dialogue line for HLE test.";
+        for (size_t i = 0; shared_msg_r2[i]; ++i) mem.write8(kStrAddr + static_cast<uint32_t>(i), static_cast<uint8_t>(shared_msg_r2[i]));
+        mem.write8(kStrAddr + static_cast<uint32_t>(std::strlen(shared_msg_r2)), 0u);
+        ctx.set_u32(4, 2u);
+        ctx.set_u32(5, kStrAddr);
+        bfe::hle_adv_push_backlog(ctx);
+        EXPECT_EQ(ui.is_adv_skip_active(), true);
+        EXPECT_EQ(mem.read8(bfe::adv_addr::kSkipToggleFlag), 1u);
+        EXPECT_EQ(bfe::hle_adv_read_text_manager().should_override_native_read(&mem, true), true);
+
+        // System save max_cmd_index stays intact (2) after hle_adv_msg_win_draw
+        bfe::hle_adv_msg_win_draw(ctx);
+        EXPECT_EQ(mem.read16(bfe::adv_read_addr::kSysReadMaxArray + 20u * 2u), 2u);
+
+        std::filesystem::remove_all("logs/test_cross_skip_saves", ec);
+        std::filesystem::remove(tmp_cfg, ec);
+    }
+
+    // 5. Real disc automatic import & regression test: active playing scenario must NOT be pre-imported
+    {
+        bfe::DiscFs disc;
+        if (disc.mount("assets/disc")) {
+            bfe::EeMemory mem;
+            // Mark scenario 164 (AYANE01.BIN) read up to cmd 50
+            mem.write16(bfe::adv_read_addr::kSysReadMaxArray + 164u * 2u, 50u);
+            bfe::AdvReadTextManager mgr;
+            mgr.reset();
+            // When sid 164 is excluded (currently playing), 0 lines are pre-imported from it
+            EXPECT_EQ(mgr.sync_from_system_save(&mem, &disc, 164u), 0u);
+            EXPECT_EQ(mgr.line_count(), 0u);
+            // When not excluded (e.g. title screen / system save load), cmd_idx < 50 lines are imported
+            size_t added = mgr.sync_from_system_save(&mem, &disc);
+            EXPECT_EQ(added >= 10u, true);
+            EXPECT_EQ(mgr.synced_max_cmd(164), 50);
+            // Calling again with unchanged system array is a fast O(1) no-op
+            EXPECT_EQ(mgr.sync_from_system_save(&mem, &disc), 0u);
+            std::printf("    (imported %lu real-disc lines from sid 164)\n",
+                        static_cast<unsigned long>(added));
+        }
+    }
+}
+
+void test_boot_logo_skip_fast_save_and_dive_wide() {
+    bfe::EeMemory mem;
+    bfe::reset_scene_detector_state();
+
+    // 1. Boot company logo skip (1 logo per CIRCLE/CROSS press)
+    constexpr uint32_t kLogoStateAddr   = 0x005194C8u;
+    constexpr uint32_t kLogoWhiteBgAddr = 0x005194CAu;
+    constexpr uint32_t kLogoAlphaAddr   = 0x005194D0u;
+
+    // Non-logo states (1=boot delay, 2=MC check, 34=done) must never be skipped
+    mem.write16(kLogoStateAddr, 1u);
+    EXPECT_EQ(bfe::hle_try_skip_boot_logo_state(&mem, bfe::PS2_BTN_CIRCLE), false);
+    EXPECT_EQ(mem.read16(kLogoStateAddr), 1u);
+    mem.write16(kLogoStateAddr, 34u);
+    EXPECT_EQ(bfe::hle_try_skip_boot_logo_state(&mem, bfe::PS2_BTN_CROSS), false);
+    EXPECT_EQ(mem.read16(kLogoStateAddr), 34u);
+
+    // Logo 1 (CRI ADX, states 7..9): non-CIRCLE/CROSS ignored; CIRCLE jumps to state 9 fade-out end + white_bg=1
+    mem.write16(kLogoStateAddr, 7u);
+    mem.write16(kLogoWhiteBgAddr, 0u);
+    mem.write32(kLogoAlphaAddr, 0x3F800000u); // 1.0f
+    EXPECT_EQ(bfe::hle_try_skip_boot_logo_state(&mem, bfe::PS2_BTN_START), false);
+    EXPECT_EQ(mem.read16(kLogoStateAddr), 7u);
+    EXPECT_EQ(bfe::hle_try_skip_boot_logo_state(&mem, bfe::PS2_BTN_CIRCLE), true);
+    EXPECT_EQ(mem.read16(kLogoStateAddr), 9u);
+    EXPECT_EQ(mem.read16(kLogoWhiteBgAddr), 1u);
+    EXPECT_EQ(mem.read32(kLogoAlphaAddr), 0u);
+
+    // Logo 2 (Alchemist, states 10..12): CROSS jumps to state 12 fade-out end (keeps white_bg=1)
+    mem.write16(kLogoStateAddr, 10u);
+    mem.write32(kLogoAlphaAddr, 0x3F000000u); // 0.5f
+    EXPECT_EQ(bfe::hle_try_skip_boot_logo_state(&mem, bfe::PS2_BTN_CROSS), true);
+    EXPECT_EQ(mem.read16(kLogoStateAddr), 12u);
+    EXPECT_EQ(mem.read16(kLogoWhiteBgAddr), 1u);
+    EXPECT_EQ(mem.read32(kLogoAlphaAddr), 0u);
+
+    // Logo 3 (GIGA, states 13..15): CIRCLE jumps to state 15 fade-out end + white_bg=0
+    mem.write16(kLogoStateAddr, 14u);
+    mem.write32(kLogoAlphaAddr, 0x3F800000u); // 1.0f
+    EXPECT_EQ(bfe::hle_try_skip_boot_logo_state(&mem, bfe::PS2_BTN_CIRCLE), true);
+    EXPECT_EQ(mem.read16(kLogoStateAddr), 15u);
+    EXPECT_EQ(mem.read16(kLogoWhiteBgAddr), 0u);
+    EXPECT_EQ(mem.read32(kLogoAlphaAddr), 0u);
+
+    // 2. Save screen 2x detection (CSaveMenuControler @ 0x002e290c, standalone MC dialog @ 0x002e2950,
+    //    and boot MC check states 0..5 / 16..33 while boot_done @ 0x00256180 == 0)
+    mem.write32(0x00256180u, 1u); // Boot done
+    mem.write32(0x002e290cu, 0u);
+    mem.write32(0x002e2950u, 0u);
+    EXPECT_EQ(bfe::hle_is_save_screen_active(&mem), false);
+    mem.write32(0x002e290cu, 0x00001234u); // Invalid low address
+    EXPECT_EQ(bfe::hle_is_save_screen_active(&mem), false);
+    mem.write32(0x002e290cu, 0x00450000u); // Valid CSaveMenuControler
+    EXPECT_EQ(bfe::hle_is_save_screen_active(&mem), true);
+    mem.write32(0x002e290cu, 0u);
+    mem.write32(0x002e2950u, 0x00460000u); // Standalone system-save dialog
+    EXPECT_EQ(bfe::hle_is_save_screen_active(&mem), true);
+    mem.write32(0x002e2950u, 0u);
+    // Boot MC check states (boot_done == 0): states 0..5 & 16..33 are active, logos 6..15 are excluded
+    mem.write32(0x00256180u, 0u);
+    mem.write16(kLogoStateAddr, 2u);  // Boot MC check
+    EXPECT_EQ(bfe::hle_is_save_screen_active(&mem), true);
+    mem.write16(kLogoStateAddr, 7u);  // Company logo 1 -> excluded
+    EXPECT_EQ(bfe::hle_is_save_screen_active(&mem), false);
+    mem.write16(kLogoStateAddr, 27u); // Boot system data load
+    EXPECT_EQ(bfe::hle_is_save_screen_active(&mem), true);
+    mem.write32(0x00256180u, 1u);     // Boot finished -> inactive
+    EXPECT_EQ(bfe::hle_is_save_screen_active(&mem), false);
+
+    // 3. Event battle true widescreen active immediately on dive-in (main_st == 11/13/14/15)
+    constexpr uint32_t kMenuObjAddr = 0x00400000u;
+    constexpr uint32_t kMgrAddr     = 0x00410000u;
+    constexpr uint32_t kVpAddr      = 0x00410400u;
+    mem.write32(0x00299c44u, 0u); // in_battle = 0
+    mem.write32(0x002e2908u, kMenuObjAddr);
+    mem.write16(kMenuObjAddr + 34u, 0u); // menu_st = closed
+    mem.write32(0x002e2910u, 0u);
+    mem.write32(0x002e2940u, 0u);
+    mem.write32(0x00343420u, kMgrAddr);
+    mem.write32(kMgrAddr + 56u, kVpAddr);
+    mem.write32(kVpAddr + 16u, 640u);
+    mem.write32(kVpAddr + 20u, 480u); // Full-height battle viewport
+
+    bfe::AppUiController ui;
+    ui.init("", "assets/wallpaper.png");
+    // Even when ADV display mode is 4:3 FIT, dive-in event battle must go 16:9 immediately
+    EXPECT_EQ(ui.config().adv_display_mode == bfe::AdvDisplayMode::FIT_4_3, true);
+
+    bfe::HleConfig hcfg{};
+    hcfg.ui = &ui;
+    bfe::hle_init(hcfg);
+
+    for (uint32_t mst : { 11u, 13u, 14u, 15u }) {
+        bfe::reset_scene_detector_state();
+        mem.write32(0x002e2ba8u, mst); // main_st = dive-in / event battle entry
+        mem.write32(0x002e2bacu, 1u);
+        bfe::SceneMode mode = bfe::SceneMode::Other;
+        bool backlog = false;
+        bfe::detect_game_scene(&mem, mode, backlog);
+        EXPECT_EQ(mode == bfe::SceneMode::AdvNormal, true);
+        EXPECT_EQ(backlog, false);
+    }
+
+    // Trigger event-battle map draw while in main_st == 15 (mid-air dive descent before landing)
+    bfe::reset_scene_detector_state();
+    mem.write32(0x002e2ba8u, 15u);
+    mem.write32(0x002e2bacu, 1u);
+    bfe::hle_notify_event_battle_map_drawn(&mem);
+    EXPECT_EQ(bfe::hle_is_event_battle_active(), true);
+    EXPECT_EQ(mem.read32(kVpAddr + 16u), bfe::kBattleWideVirtWU32);
+    EXPECT_EQ(ui.display_config().event_battle_active, true);
+    EXPECT_EQ(ui.display_config().battle_virt_w, bfe::kBattleWideVirtW);
+    EXPECT_EQ(bfe::should_draw_wallpaper(960, 544, ui.display_config()), false);
+
+    // Trigger event-battle map draw while in SceneMode::Other (e.g. main_st==0, sub_st==39 scripted wait
+    // or post-battle g_in_adv_story==false with sub_st==1): must STILL activate true widescreen immediately!
+    bfe::reset_scene_detector_state();
+    mem.write32(0x002e2ba8u, 0u);
+    mem.write32(0x002e2bacu, 39u); // Scripted animation/dive wait (detect_game_scene -> Other)
+    mem.write32(kVpAddr + 16u, 640u);
+    {
+        bfe::SceneMode mode = bfe::SceneMode::AdvNormal;
+        bool backlog = false;
+        bfe::detect_game_scene(&mem, mode, backlog);
+        EXPECT_EQ(mode == bfe::SceneMode::Other, true);
+    }
+    bfe::hle_notify_event_battle_map_drawn(&mem);
+    EXPECT_EQ(bfe::hle_is_event_battle_active(), true);
+    EXPECT_EQ(mem.read32(kVpAddr + 16u), bfe::kBattleWideVirtWU32);
+    EXPECT_EQ(ui.display_config().event_battle_active, true);
+    EXPECT_EQ(ui.display_config().battle_virt_w, bfe::kBattleWideVirtW);
+    EXPECT_EQ(bfe::should_draw_wallpaper(960, 544, ui.display_config()), false);
+    {
+        bfe::GsVertex tile[3]{};
+        tile[0].x = 0.0f;   tile[0].y = 0.0f;   tile[0].z = -2.0f;
+        tile[1].x = 848.0f; tile[1].y = 0.0f;   tile[1].z = -2.0f;
+        tile[2].x = 848.0f; tile[2].y = 448.0f; tile[2].z = -2.0f;
+        bool ui_started = false;
+        EXPECT_EQ(bfe::is_adv_wide_bg_layer(tile, 3, true, ui.display_config(), ui_started), true);
+        auto tr = bfe::compute_screen_transform(960, 544, ui.display_config(), true);
+        EXPECT_EQ(tr.ox, 0.0f);
+        EXPECT_EQ(std::abs(tr.sx - (960.0f / bfe::kBattleWideVirtW)) < 0.001f, true);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -3106,6 +3485,8 @@ int main() {
     run_test("adv_voice_continue", test_adv_voice_continue);
     run_test("adv_face_dst_alpha_and_battle_bg_tag", test_adv_face_dst_alpha_and_battle_bg_tag);
     run_test("weapon_dev_chart_and_gotf_font", test_weapon_dev_chart_and_gotf_font);
+    run_test("adv_cross_route_read_skip", test_adv_cross_route_read_skip);
+    run_test("boot_logo_skip_fast_save_and_dive_wide", test_boot_logo_skip_fast_save_and_dive_wide);
     std::printf("Results: %d passed, %d failed\n", g_passed, g_failed);
     return (g_failed == 0) ? 0 : 1;
 }

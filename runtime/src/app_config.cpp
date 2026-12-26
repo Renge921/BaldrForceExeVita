@@ -77,6 +77,10 @@ bool AppConfig::load(const std::string& path) {
             wallpaper_enabled = parse_bool(val, wallpaper_enabled);
         } else if (key == "voice_continue") {
             voice_continue = parse_bool(val, voice_continue);
+        } else if (key == "cross_route_read_skip") {
+            cross_route_read_skip = parse_bool(val, cross_route_read_skip);
+        } else if (key == "fast_save_screen") {
+            fast_save_screen = parse_bool(val, fast_save_screen);
         } else if (key == "wallpaper_path") {
             if (!val.empty()) wallpaper_path = val;
         }
@@ -92,6 +96,8 @@ bool AppConfig::save(const std::string& path) const {
     oss << "battle_widescreen=" << (battle_widescreen ? 1 : 0) << "\n";
     oss << "wallpaper_enabled=" << (wallpaper_enabled ? 1 : 0) << "\n";
     oss << "voice_continue=" << (voice_continue ? 1 : 0) << "\n";
+    oss << "cross_route_read_skip=" << (cross_route_read_skip ? 1 : 0) << "\n";
+    oss << "fast_save_screen=" << (fast_save_screen ? 1 : 0) << "\n";
     if (!wallpaper_path.empty()) {
         oss << "wallpaper_path=" << wallpaper_path << "\n";
     }
@@ -122,13 +128,15 @@ void AppUiController::init(const std::string& config_path, const std::string& de
     cfg_.wallpaper_path = default_wallpaper_path;
     if (!config_path_.empty()) {
         if (cfg_.load(config_path_)) {
-            std::printf("[CFG] Loaded config from %s (adv=%s, battle_wide=%d, touch=%d, wp=%d, voice_cont=%d)\n",
+            std::printf("[CFG] Loaded config from %s (adv=%s, battle_wide=%d, touch=%d, wp=%d, voice_cont=%d, cross_skip=%d, fast_save=%d)\n",
                         config_path_.c_str(),
                         cfg_.adv_display_mode == AdvDisplayMode::WIDE_16_9 ? "16:9" : "4:3",
                         cfg_.battle_widescreen ? 1 : 0,
                         cfg_.touch_enabled ? 1 : 0,
                         cfg_.wallpaper_enabled ? 1 : 0,
-                        cfg_.voice_continue ? 1 : 0);
+                        cfg_.voice_continue ? 1 : 0,
+                        cfg_.cross_route_read_skip ? 1 : 0,
+                        cfg_.fast_save_screen ? 1 : 0);
         }
     }
     if (cfg_.wallpaper_path.empty()) {
@@ -155,7 +163,7 @@ void AppUiController::save_config() {
 
 void AppUiController::set_scene_state(SceneMode mode, bool backlog_open, bool event_battle_active) {
     const bool ev_active =
-        event_battle_active && (mode == SceneMode::AdvNormal || mode == SceneMode::AdvHideWindow);
+        event_battle_active && mode != SceneMode::Battle && mode != SceneMode::AdvModal;
     if (mode != prev_scene_ || ev_active != disp_.event_battle_active) {
         if (mode == SceneMode::Battle || mode == SceneMode::Other || ev_active) {
             disp_.adv_scroll_y = 0.0f;
@@ -375,7 +383,7 @@ uint16_t AppUiController::process_pad_input(uint16_t raw_buttons) {
 
     // 2b. While overlay menu is open, consume all controller input for menu navigation
     if (disp_.overlay.open) {
-        constexpr int kMenuItems = 6;
+        constexpr int kMenuItems = 8;
         if (newly_pressed & PS2_BTN_UP) {
             disp_.overlay.cursor = (disp_.overlay.cursor + kMenuItems - 1) % kMenuItems;
         }
@@ -404,12 +412,22 @@ uint16_t AppUiController::process_pad_input(uint16_t raw_buttons) {
                     save_config();
                     show_toast(cfg_.voice_continue ? "VOICE CONTINUE: ON" : "VOICE CONTINUE: OFF");
                     break;
-                case 4: // Weapon Development Chart
+                case 4: // Cross-Route Read Skip
+                    cfg_.cross_route_read_skip = !cfg_.cross_route_read_skip;
+                    save_config();
+                    show_toast(cfg_.cross_route_read_skip ? "CROSS-ROUTE SKIP: ON" : "CROSS-ROUTE SKIP: OFF");
+                    break;
+                case 5: // Fast Save Screen (2x speed on save/load screens)
+                    cfg_.fast_save_screen = !cfg_.fast_save_screen;
+                    save_config();
+                    show_toast(cfg_.fast_save_screen ? "FAST SAVE SCREEN: ON (2X)" : "FAST SAVE SCREEN: OFF (1X)");
+                    break;
+                case 6: // Weapon Development Chart
                     if (newly_pressed & PS2_BTN_CIRCLE) {
                         open_weapon_chart();
                     }
                     break;
-                case 5: // Close
+                case 7: // Close
                     if (newly_pressed & PS2_BTN_CIRCLE) {
                         disp_.overlay.open = false;
                         save_config();

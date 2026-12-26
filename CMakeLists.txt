@@ -43,6 +43,7 @@ set(BFE_RUNTIME_SOURCES
     runtime/src/app_config.cpp
     runtime/src/weapon_chart.cpp
     runtime/src/adv_rewind.cpp
+    runtime/src/adv_read_text.cpp
     runtime/src/recomp_runtime.cpp
     runtime/src/hle_syscalls.cpp
     runtime/src/hle_mc.cpp
