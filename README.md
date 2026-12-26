@@ -127,16 +127,16 @@ PS Vita / Linux でのゲーム本体操作（タイトル・ADV・バトル）�
 
 ---
 
-## ライセンス (License)
+## ライセンス
 
 本プロジェクトのソースコードは [GNU General Public License v3.0 (GPL-3.0)](LICENSE) の下で公開されています。
 
-## 謝辞・参考プロジェクト (Acknowledgements)
+## 謝辞・参考プロジェクト
 
 - **[Grarak/mh3-wii](https://github.com/Grarak/mh3-wii)**: PS Vita 向け Clang/LLD ビルド基盤、リンカスクリプト、GXM シェーダコンパイル構成およびパフォーマンス最適化手法の参考元
 - **VitaSDK / kubridge / CapUnlocker**: PS Vita ネイティブ開発環境および拡張メモリ・高メモリマッピング基盤
 
-## 免責事項 (Disclaimer)
+## 免責事項
 
 - 本プロジェクトは非公式のファンメイド技術検証・移植プロジェクトであり、原作および関連製品の権利者・開発元・販売元とは一切関係ありません。
 - 記載されている会社名・製品名・ゲームタイトル等は各社の商標または登録商標です。
