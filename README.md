@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="runtime/vita/sce_sys/livearea/contents/bg0.png" alt="BALDR FORCE EXE Vita" width="820">
+</p>
+
 # BALDR FORCE EXE Vita
 
 PS2版『BALDR FORCE EXE』(`SLPM_659.04`) の MIPS R5900 バイナリを C++17 へ静的リコンパイルし、HLE ランタイムによって **PS Vita ネイティブ（ARMv7 / GXM）** および **Linux ホスト（x86_64 / OpenGL）** で動作させるプロジェクトです。
