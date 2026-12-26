@@ -133,7 +133,7 @@ PS Vita / Linux でのゲーム本体操作（タイトル・ADV・バトル）�
 
 ## 謝辞・参考プロジェクト (Acknowledgements)
 
-- **mh3-wii**: PS Vita 向け Clang/LLD ビルド基盤、リンカスクリプト、GXM シェーダコンパイル構成およびパフォーマンス最適化手法の参考元
+- **[Grarak/mh3-wii](https://github.com/Grarak/mh3-wii)**: PS Vita 向け Clang/LLD ビルド基盤、リンカスクリプト、GXM シェーダコンパイル構成およびパフォーマンス最適化手法の参考元
 - **VitaSDK / kubridge / CapUnlocker**: PS Vita ネイティブ開発環境および拡張メモリ・高メモリマッピング基盤
 
 ## 免責事項 (Disclaimer)
