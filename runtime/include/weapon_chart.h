@@ -17,7 +17,7 @@ constexpr int kWeaponChartCount = 63;
 constexpr uint32_t kWeaponDevTableAddr    = 0x003BC2A0u; // 63 * 24 bytes (3 prereqs * {int32_t id, int32_t req_base})
 constexpr uint32_t kWeaponStatusArrayAddr = 0x0025A194u; // 0x0025A088 + 268; stride = 72 bytes (3 levels * 24B)
 constexpr uint32_t kWeaponDevMgrPtrAddr   = 0x00299CD8u; // *(0x00299CD8) + 10076 = currently developing weapon_id * 3
-constexpr int32_t  kWeaponReqUsageBonus   = 25;          // func_001d7054 checks usage >= req_base + 25
+constexpr int32_t  kWeaponReqExpBonus     = 25;          // func_001d7054 checks dev_exp (+8) >= req_base + 25
 
 enum class WeaponChartTab : int {
     ALL   = 0,
@@ -34,7 +34,7 @@ enum class WeaponDevState : uint8_t {
 
 struct WeaponPrereq {
     int32_t prereq_id = -1; // 0..62, or -1 if unused
-    int32_t req_count = 0;  // Actual required usage count (table_val + 25)
+    int32_t req_exp   = 0;  // Actual required development EXP (table_val + 25)
 };
 
 struct WeaponStaticInfo {
@@ -48,9 +48,10 @@ struct WeaponStaticInfo {
 };
 
 struct WeaponRuntimeStatus {
-    WeaponDevState state       = WeaponDevState::Locked;
-    int8_t         level       = 0; // 0=Lv1, 1=Lv2, 2=Lv3
-    int32_t        usage_count = 0; // Cumulative usage count for development prerequisites
+    WeaponDevState state     = WeaponDevState::Locked;
+    int8_t         level     = 0; // 0=Lv1, 1=Lv2, 2=Lv3 (slot + 1)
+    int32_t        use_count = 0; // Cumulative usage count (slot + 4; governs EXP decay max(1, 10 - use_count))
+    int32_t        dev_exp   = 0; // Cumulative development EXP (slot + 8; checked against req_exp in func_001d7054)
 };
 
 struct WeaponChartNodeLayout {
@@ -110,11 +111,18 @@ public:
     // Read live weapon states and usage counts from guest EeMemory.
     void read_runtime_snapshot(const EeMemory* mem, WeaponChartSnapshot& out) const;
 
-    // Compute remaining usage count for a specific prerequisite (0 if already satisfied).
+    // Compute remaining development EXP for a specific prerequisite (0 if already satisfied).
+    static int remaining_exp(const WeaponPrereq& prereq, const WeaponChartSnapshot& snap);
+
+    // Compute exact remaining uses needed to reach req_exp from (cur_use_count, cur_dev_exp),
+    // matching func_001baa38: each use adds max(1, 10 - use_count) EXP and increments use_count.
+    static int remaining_uses_for_exp(int32_t cur_use_count, int32_t cur_dev_exp, int32_t req_exp);
+
+    // Compute exact remaining uses needed for a specific prerequisite (0 if already satisfied).
     static int remaining_uses(const WeaponPrereq& prereq, const WeaponChartSnapshot& snap);
 
-    // Compute total remaining uses across all prerequisites of a weapon (0 if all met or initial).
-    int total_remaining_uses(int weapon_id, const WeaponChartSnapshot& snap) const;
+    // Compute total remaining EXP across all prerequisites of a weapon (0 if all met or initial).
+    int total_remaining_exp(int weapon_id, const WeaponChartSnapshot& snap) const;
 
     // Spatial D-Pad navigation on the current tab layout.
     int navigate(WeaponChartTab tab, int current_weapon_id, int dx, int dy) const;

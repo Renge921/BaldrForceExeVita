@@ -20,3 +20,8 @@ __pycache__/
 .vscode/
 .vs/
 CMakeUserPresets.json
+
+# Docs
+/docs/performance_optimization_guide.md
+/docs/progress.md
+/docs/ps2_to_vita_porting_template.md

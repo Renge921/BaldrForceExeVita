@@ -183,7 +183,10 @@ bool AudioMixer::decode_ahx(const uint8_t* data, size_t size,
 
     out_sample_rate = sample_rate;
     out_channels = hdr_channels;
-    if (total_samples > 0 && total_samples < 48000000u) {
+    // Cap pre-reservation to avoid huge allocations from malformed headers
+    // (2,400,000 samples @ 24 kHz = 100 sec; ~4.8 MiB mono).
+    constexpr uint32_t kMaxReserveSamples = 2400000u;
+    if (total_samples > 0 && total_samples <= kMaxReserveSamples) {
         out_pcm.reserve(static_cast<size_t>(total_samples) * static_cast<size_t>(hdr_channels));
     }
 

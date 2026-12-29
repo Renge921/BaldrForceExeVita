@@ -405,7 +405,7 @@ void OverlayUiCanvas::render_weapon_chart(const OverlayMenuState& ov, const Weap
             const int dy = kViewY0 + (child_node.y + WeaponChartData::kNodeH / 2) - cam_y;
 
             const bool met = (snap.status[static_cast<size_t>(pid)].state == WeaponDevState::Owned) &&
-                             (WeaponChartData::remaining_uses(cw.prereqs[k], snap) == 0);
+                             (WeaponChartData::remaining_exp(cw.prereqs[k], snap) == 0);
             const int lane = (k - 1) * 5;
             draw_edge_ortho(buf, kChartW, kChartH, sx, sy, dx, dy, lane, 1,
                             kViewX0, kViewY0, kViewX1, kViewY1, met ? kEdgeMetDim : kEdgeDim);
@@ -429,7 +429,7 @@ void OverlayUiCanvas::render_weapon_chart(const OverlayMenuState& ov, const Weap
             const int dy = kViewY0 + (child_node.y + WeaponChartData::kNodeH / 2) - cam_y;
 
             const bool met = (snap.status[static_cast<size_t>(pid)].state == WeaponDevState::Owned) &&
-                             (WeaponChartData::remaining_uses(cw.prereqs[k], snap) == 0);
+                             (WeaponChartData::remaining_exp(cw.prereqs[k], snap) == 0);
             uint32_t ecol = kCyan;
             if (is_in_edge) {
                 ecol = met ? kGreen : kOrange;
@@ -507,13 +507,13 @@ void OverlayUiCanvas::render_weapon_chart(const OverlayMenuState& ov, const Weap
                            is_sel ? kSelOuter : txt, clip_r);
         }
 
-        // Second line: status / level / remaining uses
+        // Second line: status / level / remaining dev EXP & uses
         if (ny0 + 23 >= kViewY0 && ny0 + 38 <= kViewY1) {
             const int clip_r = std::min(nx1 - 4, kViewX1);
             char sub[64];
             uint32_t sub_col = kMuted;
             if (st.state == WeaponDevState::Owned) {
-                std::snprintf(sub, sizeof(sub), "Lv%d  使用:%d回", static_cast<int>(st.level) + 1, st.usage_count);
+                std::snprintf(sub, sizeof(sub), "Lv%d  EXP:%d", static_cast<int>(st.level) + 1, st.dev_exp);
                 sub_col = kGreen;
             } else if (st.state == WeaponDevState::Developing) {
                 std::snprintf(sub, sizeof(sub), "開発中");
@@ -525,26 +525,31 @@ void OverlayUiCanvas::render_weapon_chart(const OverlayMenuState& ov, const Weap
                 std::snprintf(sub, sizeof(sub), "初期装備");
                 sub_col = kMuted;
             } else {
-                // Find the bottleneck prerequisite (largest remaining uses)
-                int max_rem = 0;
+                // Find the bottleneck prerequisite (largest remaining dev EXP)
+                int max_rem_exp = 0;
+                int max_rem_uses = 0;
                 int unmet_cnt = 0;
                 for (int k = 0; k < w.num_prereqs; ++k) {
                     const int pid = w.prereqs[k].prereq_id;
-                    const int rem = WeaponChartData::remaining_uses(w.prereqs[k], snap);
+                    const int rem_exp = WeaponChartData::remaining_exp(w.prereqs[k], snap);
+                    const int rem_uses = WeaponChartData::remaining_uses(w.prereqs[k], snap);
                     const bool p_owned = (pid >= 0 && snap.status[static_cast<size_t>(pid)].state == WeaponDevState::Owned);
-                    if (rem > 0 || !p_owned) {
+                    if (rem_exp > 0 || !p_owned) {
                         ++unmet_cnt;
-                        if (rem > max_rem) max_rem = rem;
+                        if (rem_exp > max_rem_exp) {
+                            max_rem_exp = rem_exp;
+                            max_rem_uses = rem_uses;
+                        }
                     }
                 }
                 if (unmet_cnt == 0) {
                     std::snprintf(sub, sizeof(sub), "開発可能");
                     sub_col = kCyan;
-                } else if (max_rem > 0 && unmet_cnt > 1) {
-                    std::snprintf(sub, sizeof(sub), "あと%d回 他%d", max_rem, unmet_cnt - 1);
+                } else if (max_rem_exp > 0 && unmet_cnt > 1) {
+                    std::snprintf(sub, sizeof(sub), "あと%dEXP 他%d", max_rem_exp, unmet_cnt - 1);
                     sub_col = kOrange;
-                } else if (max_rem > 0) {
-                    std::snprintf(sub, sizeof(sub), "あと%d回", max_rem);
+                } else if (max_rem_exp > 0) {
+                    std::snprintf(sub, sizeof(sub), "あと%dEXP(%d回)", max_rem_exp, max_rem_uses);
                     sub_col = kOrange;
                 } else {
                     std::snprintf(sub, sizeof(sub), "開発元未所持");
@@ -600,40 +605,41 @@ void OverlayUiCanvas::render_weapon_chart(const OverlayMenuState& ov, const Weap
         font.draw_ui_utf8(buf, kChartW, kChartH, 14, 418, st_line, st_col);
 
         char use_line[64];
-        std::snprintf(use_line, sizeof(use_line), "現在使用回数: %d回", st.usage_count);
-        font.draw_ui_utf8(buf, kChartW, kChartH, 14, 442, use_line, kWhite);
+        std::snprintf(use_line, sizeof(use_line), "開発EXP:%d  使用:%d回", st.dev_exp, st.use_count);
+        font.draw_ui_utf8(buf, kChartW, kChartH, 14, 442, use_line, kWhite, 294);
     }
 
     // Vertical divider 1
     fill_rect(buf, kChartW, kChartH, 298, 392, 300, 474, kCyanDim);
 
-    // Center block: prerequisites with exact remaining counts (x = 308..668)
+    // Center block: prerequisites with exact remaining dev EXP and required uses (x = 308..668)
     {
-        font.draw_ui_utf8(buf, kChartW, kChartH, 308, 392, "開発元 (必要回数)", kCyan);
+        font.draw_ui_utf8(buf, kChartW, kChartH, 308, 392, "開発元 (必要EXP)", kCyan);
         if (sel_w.num_prereqs == 0) {
             font.draw_ui_utf8(buf, kChartW, kChartH, 314, 416, "初期装備 (開発元なし)", kMuted);
         } else {
             for (int k = 0; k < sel_w.num_prereqs; ++k) {
                 const int ry = 414 + k * 21;
                 const int pid = sel_w.prereqs[k].prereq_id;
-                const int req = sel_w.prereqs[k].req_count;
+                const int req = sel_w.prereqs[k].req_exp;
                 const auto& pw = data.weapon(pid);
                 const auto& pst = snap.status[static_cast<size_t>(pid)];
-                const int rem = WeaponChartData::remaining_uses(sel_w.prereqs[k], snap);
+                const int rem_exp = WeaponChartData::remaining_exp(sel_w.prereqs[k], snap);
+                const int rem_uses = WeaponChartData::remaining_uses(sel_w.prereqs[k], snap);
                 const bool p_owned = (pst.state == WeaponDevState::Owned);
-                const bool met = p_owned && (rem == 0);
+                const bool met = p_owned && (rem_exp == 0);
 
-                font.draw_sjis(buf, kChartW, kChartH, 312, ry, pw.name_sjis.c_str(), kWhite, 480);
+                font.draw_sjis(buf, kChartW, kChartH, 312, ry, pw.name_sjis.c_str(), kWhite, 460);
 
                 char cnt_buf[64];
                 if (met) {
-                    std::snprintf(cnt_buf, sizeof(cnt_buf), "%d/%d回 達成", pst.usage_count, req);
+                    std::snprintf(cnt_buf, sizeof(cnt_buf), "%d/%dEXP 達成", pst.dev_exp, req);
                 } else if (!p_owned) {
-                    std::snprintf(cnt_buf, sizeof(cnt_buf), "%d/%d回 あと%d回(未)", pst.usage_count, req, rem);
+                    std::snprintf(cnt_buf, sizeof(cnt_buf), "%d/%d 残%dEXP(%d回)未", pst.dev_exp, req, rem_exp, rem_uses);
                 } else {
-                    std::snprintf(cnt_buf, sizeof(cnt_buf), "%d/%d回 あと%d回", pst.usage_count, req, rem);
+                    std::snprintf(cnt_buf, sizeof(cnt_buf), "%d/%d 残%dEXP(%d回)", pst.dev_exp, req, rem_exp, rem_uses);
                 }
-                font.draw_ui_utf8(buf, kChartW, kChartH, 484, ry, cnt_buf, met ? kGreen : kOrange, 668);
+                font.draw_ui_utf8(buf, kChartW, kChartH, 464, ry, cnt_buf, met ? kGreen : kOrange, 668);
             }
         }
     }
@@ -657,25 +663,27 @@ void OverlayUiCanvas::render_weapon_chart(const OverlayMenuState& ov, const Weap
                 int req_for_this = 0;
                 for (int k = 0; k < cw.num_prereqs; ++k) {
                     if (cw.prereqs[k].prereq_id == sel_id) {
-                        req_for_this = cw.prereqs[k].req_count;
+                        req_for_this = cw.prereqs[k].req_exp;
                         break;
                     }
                 }
-                const int rem = std::max(0, req_for_this - snap.status[static_cast<size_t>(sel_id)].usage_count);
+                const auto& cur_st = snap.status[static_cast<size_t>(sel_id)];
+                const int rem_exp = std::max(0, req_for_this - cur_st.dev_exp);
+                const int rem_uses = WeaponChartData::remaining_uses_for_exp(cur_st.use_count, cur_st.dev_exp, req_for_this);
 
                 font.draw_sjis(buf, kChartW, kChartH, 686, ry, cw.name_sjis.c_str(),
-                               cst.state == WeaponDevState::Owned ? kGreen : kWhite, 834);
+                               cst.state == WeaponDevState::Owned ? kGreen : kWhite, 810);
 
                 char rbuf[32];
                 if (cst.state == WeaponDevState::Owned) {
                     std::snprintf(rbuf, sizeof(rbuf), "済");
-                } else if (rem == 0) {
+                } else if (rem_exp == 0) {
                     std::snprintf(rbuf, sizeof(rbuf), "達成");
                 } else {
-                    std::snprintf(rbuf, sizeof(rbuf), "あと%d回", rem);
+                    std::snprintf(rbuf, sizeof(rbuf), "残%d(%d回)", rem_exp, rem_uses);
                 }
-                font.draw_ui_utf8(buf, kChartW, kChartH, 838, ry, rbuf,
-                                  (cst.state == WeaponDevState::Owned || rem == 0) ? kGreen : kCyan, 910);
+                font.draw_ui_utf8(buf, kChartW, kChartH, 814, ry, rbuf,
+                                  (cst.state == WeaponDevState::Owned || rem_exp == 0) ? kGreen : kCyan, 916);
             }
             if (sel_w.children.size() > 3) {
                 char more[24];

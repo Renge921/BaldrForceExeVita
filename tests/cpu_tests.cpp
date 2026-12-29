@@ -2699,6 +2699,26 @@ void test_adv_face_dst_alpha_and_battle_bg_tag() {
         EXPECT_EQ(bfe::compute_battle_bg_scroll_delta(prev_q.data(), prev_q.size(),
                                                       cur_cut.data(), cur_cut.size(),
                                                       dx, dy, &cv, &tv), false);
+
+        // Mixed map with many repeated 32x32 floor tiles + 3 unique 145x145 tiles scrolling +20px (> 32/2):
+        // Repeated small tiles would vote -12px (nearest neighbor), so unique tiles must win with exact +20px.
+        std::vector<bfe::BattleBgQuad> prev_mix, cur_mix;
+        for (int c = 0; c < 12; ++c) {
+            prev_mix.push_back({ 0x9001ull, c * 32.0f, 0.0f, 32.0f, 32.0f, 0.0f, 0.0f, 1.0f, 1.0f });
+            cur_mix.push_back({ 0x9001ull, c * 32.0f + 20.0f, 0.0f, 32.0f, 32.0f, 0.0f, 0.0f, 1.0f, 1.0f });
+        }
+        for (int k = 0; k < 3; ++k) {
+            prev_mix.push_back({ 0xA000ull + static_cast<uint64_t>(k),
+                                 k * 145.0f, 128.0f, 145.0f, 145.0f, 0.0f, 0.0f, 1.0f, 1.0f });
+            cur_mix.push_back({ 0xA000ull + static_cast<uint64_t>(k),
+                                k * 145.0f + 20.0f, 128.0f, 145.0f, 145.0f, 0.0f, 0.0f, 1.0f, 1.0f });
+        }
+        EXPECT_EQ(bfe::compute_battle_bg_scroll_delta(prev_mix.data(), prev_mix.size(),
+                                                      cur_mix.data(), cur_mix.size(),
+                                                      dx, dy, &cv, &tv), true);
+        EXPECT_EQ(std::fabs(dx - 20.0f) < 0.01f, true);
+        EXPECT_EQ(std::fabs(dy) < 0.01f, true);
+        EXPECT_EQ(cv, 3u);
     }
 
     // 4. Verify ADV stand/face fractional-tile UV clamping prevents sampling into unused 64x64 tile padding:
@@ -2980,14 +3000,14 @@ void test_adv_face_dst_alpha_and_battle_bg_tag() {
 }
 
 void test_weapon_dev_chart_and_gotf_font() {
-    // 1. Synthetic development table test (verifies DAG depth, remaining uses, state classification, navigation)
+    // 1. Synthetic development table test (verifies DAG depth, remaining EXP/uses with 10->9->...->1 decay, state classification, navigation)
     std::vector<uint8_t> syn_tbl(static_cast<size_t>(bfe::kWeaponChartCount) * 24u, 0xFFu);
     auto set_prereq = [&](int wid, int slot, int32_t pid, int32_t req_base) {
         uint8_t* p = syn_tbl.data() + static_cast<size_t>(wid) * 24u + static_cast<size_t>(slot) * 8u;
         std::memcpy(p + 0, &pid, 4);
         std::memcpy(p + 4, &req_base, 4);
     };
-    // w00 -> w01 (req 25+25=50) -> w02 (req 50+25=75)
+    // w00 -> w01 (req 25+25=50 EXP) -> w02 (req 50+25=75 EXP)
     set_prereq(1, 0, 0, 25);
     set_prereq(2, 0, 1, 50);
 
@@ -2995,9 +3015,24 @@ void test_weapon_dev_chart_and_gotf_font() {
     EXPECT_EQ(chart.load_from_dev_table(syn_tbl.data(), syn_tbl.size()), true);
     EXPECT_EQ(chart.weapon(1).num_prereqs, 1);
     EXPECT_EQ(chart.weapon(1).prereqs[0].prereq_id, 0);
-    EXPECT_EQ(chart.weapon(1).prereqs[0].req_count, 50);
+    EXPECT_EQ(chart.weapon(1).prereqs[0].req_exp, 50);
     EXPECT_EQ(chart.weapon(0).children.size(), 1u);
     EXPECT_EQ(chart.weapon(0).children[0], 1);
+
+    // Verify exact EXP decay simulation (func_001baa38: gain = max(1, 10 - use_count))
+    // From 0 uses / 0 EXP:
+    //   25 EXP: 10+9+8 = 27 -> 3 uses
+    //   50 EXP: 10+9+8+7+6+5+4+3 = 52 -> 8 uses
+    //   75 EXP: 9 uses -> 54 EXP, +21 uses at +1/use -> 30 uses
+    //  100 EXP: 9 uses -> 54 EXP, +46 uses at +1/use -> 55 uses
+    //  175 EXP: 9 uses -> 54 EXP, +121 uses at +1/use -> 130 uses
+    EXPECT_EQ(bfe::WeaponChartData::remaining_uses_for_exp(0, 0, 25), 3);
+    EXPECT_EQ(bfe::WeaponChartData::remaining_uses_for_exp(0, 0, 50), 8);
+    EXPECT_EQ(bfe::WeaponChartData::remaining_uses_for_exp(0, 0, 75), 30);
+    EXPECT_EQ(bfe::WeaponChartData::remaining_uses_for_exp(0, 0, 100), 55);
+    EXPECT_EQ(bfe::WeaponChartData::remaining_uses_for_exp(0, 0, 175), 130);
+    EXPECT_EQ(bfe::WeaponChartData::remaining_uses_for_exp(10, 55, 75), 20);
+    EXPECT_EQ(bfe::WeaponChartData::remaining_uses_for_exp(8, 52, 50), 0);
 
     const auto& lay_all = chart.layout(bfe::WeaponChartTab::ALL);
     EXPECT_EQ(lay_all.nodes.size(), static_cast<size_t>(bfe::kWeaponChartCount));
@@ -3008,11 +3043,13 @@ void test_weapon_dev_chart_and_gotf_font() {
     // Runtime snapshot from EeMemory
     bfe::EeMemory mem;
     uint8_t* ram = mem.main_ram();
-    // w00: owned, Lv2 (1), 32 uses
+    // w00: owned, Lv2 (1), 4 uses -> 10+9+8+7 = 34 dev_exp
     ram[bfe::kWeaponStatusArrayAddr + 0 * 72 + 0] = 5;
     ram[bfe::kWeaponStatusArrayAddr + 0 * 72 + 1] = 1;
-    int32_t u0 = 32;
-    std::memcpy(ram + bfe::kWeaponStatusArrayAddr + 0 * 72 + 8, &u0, 4);
+    int32_t u0_cnt = 4;
+    int32_t u0_exp = 34;
+    std::memcpy(ram + bfe::kWeaponStatusArrayAddr + 0 * 72 + 4, &u0_cnt, 4);
+    std::memcpy(ram + bfe::kWeaponStatusArrayAddr + 0 * 72 + 8, &u0_exp, 4);
     // w01: available (raw state 2)
     ram[bfe::kWeaponStatusArrayAddr + 1 * 72 + 0] = 2;
     // w02: developing via dev manager pointer
@@ -3025,10 +3062,13 @@ void test_weapon_dev_chart_and_gotf_font() {
     chart.read_runtime_snapshot(&mem, snap);
     EXPECT_EQ(snap.status[0].state == bfe::WeaponDevState::Owned, true);
     EXPECT_EQ(snap.status[0].level, 1);
-    EXPECT_EQ(snap.status[0].usage_count, 32);
+    EXPECT_EQ(snap.status[0].use_count, 4);
+    EXPECT_EQ(snap.status[0].dev_exp, 34);
     EXPECT_EQ(snap.status[1].state == bfe::WeaponDevState::Available, true);
     EXPECT_EQ(snap.status[2].state == bfe::WeaponDevState::Developing, true);
-    EXPECT_EQ(bfe::WeaponChartData::remaining_uses(chart.weapon(1).prereqs[0], snap), 18); // 50 - 32
+    EXPECT_EQ(bfe::WeaponChartData::remaining_exp(chart.weapon(1).prereqs[0], snap), 16); // 50 - 34
+    // Next uses from u=4: +6 (40), +5 (45), +4 (49), +3 (52 >= 50) -> 4 uses
+    EXPECT_EQ(bfe::WeaponChartData::remaining_uses(chart.weapon(1).prereqs[0], snap), 4);
     EXPECT_EQ(chart.navigate(bfe::WeaponChartTab::ALL, 0, 1, 0), 1);
     EXPECT_EQ(chart.navigate(bfe::WeaponChartTab::ALL, 1, 1, 0), 2);
     EXPECT_EQ(chart.navigate(bfe::WeaponChartTab::ALL, 2, -1, 0), 1);
@@ -3050,39 +3090,36 @@ void test_weapon_dev_chart_and_gotf_font() {
         // Verify real development relationships from SLPM_659.04
         EXPECT_EQ(real_chart.weapon(3).num_prereqs, 1);
         EXPECT_EQ(real_chart.weapon(3).prereqs[0].prereq_id, 2);
-        EXPECT_EQ(real_chart.weapon(3).prereqs[0].req_count, 50);
+        EXPECT_EQ(real_chart.weapon(3).prereqs[0].req_exp, 50);
         EXPECT_EQ(real_chart.weapon(31).num_prereqs, 3); // Energy Field has 3 prereqs
 
         // Populate realistic mid-game weapon states into real_mem for visual preview
         uint8_t* rram = real_mem.main_ram();
+        auto set_wstat = [&](int id, uint8_t st, uint8_t lv, int32_t use_cnt, int32_t dev_exp) {
+            uint8_t* slot = rram + bfe::kWeaponStatusArrayAddr + static_cast<size_t>(id) * 72u;
+            slot[0] = st;
+            slot[1] = lv;
+            std::memcpy(slot + 4, &use_cnt, 4);
+            std::memcpy(slot + 8, &dev_exp, 4);
+        };
         const int initial_ids[] = { 0, 1, 2, 4, 17, 23, 26, 32, 33, 34, 45, 56 };
         for (int id : initial_ids) {
-            rram[bfe::kWeaponStatusArrayAddr + static_cast<size_t>(id) * 72u + 0] = 5; // Owned
-            rram[bfe::kWeaponStatusArrayAddr + static_cast<size_t>(id) * 72u + 1] = 1; // Lv2
-            int32_t u = 35;
-            std::memcpy(rram + bfe::kWeaponStatusArrayAddr + static_cast<size_t>(id) * 72u + 8, &u, 4);
+            set_wstat(id, 5, 1, 4, 34); // Owned, Lv2, 4 uses -> 34 EXP
         }
-        // w02 (Arm Upper) = 50 uses -> w03 (Boost Upper) Available
-        int32_t u2 = 50;
-        std::memcpy(rram + bfe::kWeaponStatusArrayAddr + 2u * 72u + 8, &u2, 4);
+        // w02 (Arm Upper) = 8 uses / 52 EXP -> w03 (Boost Upper) Available
+        set_wstat(2, 5, 1, 8, 52);
         rram[bfe::kWeaponStatusArrayAddr + 3u * 72u + 0] = 2; // Available
-        // w04 (Low Kick) = 60 uses -> w06 (Jumping Knee) Owned, 40 uses
-        int32_t u4 = 60;
-        std::memcpy(rram + bfe::kWeaponStatusArrayAddr + 4u * 72u + 8, &u4, 4);
-        rram[bfe::kWeaponStatusArrayAddr + 6u * 72u + 0] = 5;
-        int32_t u6 = 40;
-        std::memcpy(rram + bfe::kWeaponStatusArrayAddr + 6u * 72u + 8, &u6, 4);
-        // w23 (Gatling Rod) = 75 uses -> w07 (Side Step Kick) Owned, 52 uses
-        int32_t u23 = 75;
-        std::memcpy(rram + bfe::kWeaponStatusArrayAddr + 23u * 72u + 8, &u23, 4);
-        rram[bfe::kWeaponStatusArrayAddr + 7u * 72u + 0] = 5;
-        int32_t u7 = 52;
-        std::memcpy(rram + bfe::kWeaponStatusArrayAddr + 7u * 72u + 8, &u7, 4);
+        // w04 (Low Kick) = 15 uses / 60 EXP -> w06 (Jumping Knee) Owned, 5 uses / 40 EXP
+        set_wstat(4, 5, 1, 15, 60);
+        set_wstat(6, 5, 0, 5, 40);
+        // w23 (Gatling Rod) = 30 uses / 75 EXP -> w07 (Side Step Kick) Owned, 8 uses / 52 EXP
+        set_wstat(23, 5, 1, 30, 75);
+        set_wstat(7, 5, 0, 8, 52);
 
         bfe::OverlayMenuState ov{};
         ov.chart_open = true;
         ov.chart_tab = static_cast<int>(bfe::WeaponChartTab::MELEE);
-        ov.chart_selected_id = 8; // Boost Kick (requires w07 >= 75, w06 >= 75)
+        ov.chart_selected_id = 8; // Boost Kick (requires w07 >= 75 EXP, w06 >= 75 EXP)
         real_chart.read_runtime_snapshot(&real_mem, ov.chart_snapshot);
 
         std::vector<uint32_t> rgba;
@@ -3447,6 +3484,384 @@ void test_boot_logo_skip_fast_save_and_dive_wide() {
     }
 }
 
+void test_event_battle_cg_overlay_16_9() {
+    bfe::EeMemory mem;
+    bfe::reset_scene_detector_state();
+
+    constexpr uint32_t kMenuObj = 0x00400000u;
+    constexpr uint32_t kMgrAddr = 0x00410000u;
+    constexpr uint32_t kVpAddr  = 0x00411000u;
+    constexpr uint32_t kBgObj   = 0x00420000u;
+    constexpr uint32_t kBgTex   = 0x00430000u;
+    mem.write32(0x00299c44u, 0u); // in_battle = 0 (ADV event battle)
+    mem.write32(0x002e2908u, kMenuObj);
+    mem.write16(kMenuObj + 34u, 0u);
+    mem.write32(0x002e2ba8u, 0u); // main_st = 0
+    mem.write32(0x002e2bacu, 2u); // sub_st = 2 (ADV dialogue)
+    mem.write32(0x00343420u, kMgrAddr);
+    mem.write32(kMgrAddr + 56u, kVpAddr);
+    mem.write32(kVpAddr + 16u, 640u);
+    mem.write32(kVpAddr + 20u, 480u);
+
+    bfe::AppUiController ui;
+    ui.init("", "");
+    ui.toggle_adv_display_mode(); // FIT_4_3 -> WIDE_16_9 (updates both cfg_ and disp_)
+    EXPECT_EQ(ui.config().adv_display_mode == bfe::AdvDisplayMode::WIDE_16_9, true);
+    bfe::HleConfig cfg{};
+    cfg.ui = &ui;
+    bfe::hle_init(cfg);
+
+    // 1. hle_has_active_adv_bg() checks both kBgObjPtr and loaded texture *(bg_obj + 4)
+    EXPECT_EQ(bfe::hle_has_active_adv_bg(&mem), false);
+    mem.write32(bfe::adv_addr::kBgObjPtr, kBgObj);
+    mem.write32(kBgObj + 4u, 0u); // bg_id < 0 placeholder without texture
+    EXPECT_EQ(bfe::hle_has_active_adv_bg(&mem), false);
+    mem.write32(kBgObj + 4u, kBgTex);
+    EXPECT_EQ(bfe::hle_has_active_adv_bg(&mem), true);
+    mem.write32(bfe::adv_addr::kBgObjPtr, 0u);
+
+    // 2. Normal event battle (no CG): 848px true widescreen is active
+    bfe::hle_notify_event_battle_map_drawn(&mem);
+    EXPECT_EQ(bfe::hle_is_event_battle_active(), true);
+    EXPECT_EQ(ui.display_config().event_battle_active, true);
+    EXPECT_EQ(ui.display_config().battle_virt_w, bfe::kBattleWideVirtW);
+    EXPECT_EQ(mem.read32(0x003AAD74u), 0x44540000u); // 848.0f
+
+    // 3. Full-screen 1-sheet CG appears during event battle while 2D map keeps drawing underneath
+    mem.write32(bfe::adv_addr::kBgObjPtr, kBgObj);
+    mem.write32(kBgObj + 4u, kBgTex);
+    bfe::hle_notify_event_battle_map_drawn(&mem);
+
+    // Event battle rewind-disable flag stays true, but display switches to ADV 16:9 full-screen
+    EXPECT_EQ(bfe::hle_is_event_battle_active(), true);
+    EXPECT_EQ(ui.display_config().event_battle_active, false);
+    EXPECT_EQ(ui.display_config().battle_virt_w, 640.0f);
+    EXPECT_EQ(mem.read32(0x003AAD74u), 0x44200000u); // H3D cull restored to 640.0f
+    EXPECT_EQ(bfe::should_draw_wallpaper(960, 544, ui.display_config()), false);
+    {
+        bfe::GsVertex cg[3]{};
+        cg[0].x = 0.0f;   cg[0].y = 0.0f;   cg[0].z = 0.0f;
+        cg[1].x = 640.0f; cg[1].y = 0.0f;   cg[1].z = 0.0f;
+        cg[2].x = 640.0f; cg[2].y = 448.0f; cg[2].z = 0.0f;
+        bool ui_started = false;
+        EXPECT_EQ(bfe::is_adv_wide_bg_layer(cg, 3, true, ui.display_config(), ui_started), true);
+        auto tr = bfe::compute_screen_transform(960, 544, ui.display_config(), true);
+        // Full 16:9 zoom (640 -> 960, sx=1.5, ox=0), NOT left-aligned 4:3 (sx=960/848=1.132)
+        EXPECT_EQ(std::abs(tr.sx - 1.5f) < 0.001f, true);
+        EXPECT_EQ(std::abs(tr.ox - 0.0f) < 0.001f, true);
+    }
+
+    // 4. Same event-battle CG with 4:3 option: centered 4:3 + wallpaper (no left-aligned 4:3 + 2D map)
+    ui.toggle_adv_display_mode(); // WIDE_16_9 -> FIT_4_3
+    EXPECT_EQ(ui.config().adv_display_mode == bfe::AdvDisplayMode::FIT_4_3, true);
+    EXPECT_EQ(bfe::should_draw_wallpaper(960, 544, ui.display_config()), true);
+    {
+        auto tr = bfe::compute_screen_transform(960, 544, ui.display_config(), false);
+        const float expected_ox = (960.0f - 544.0f * (4.0f / 3.0f)) * 0.5f;
+        EXPECT_EQ(std::abs(tr.ox - expected_ox) < 0.1f, true);
+    }
+    ui.toggle_adv_display_mode(); // FIT_4_3 -> WIDE_16_9
+
+    // 5. CG cleared -> immediately restores 848px true widescreen event battle on the next map draw
+    mem.write32(bfe::adv_addr::kBgObjPtr, 0u);
+    bfe::hle_notify_event_battle_map_drawn(&mem);
+    EXPECT_EQ(ui.display_config().event_battle_active, true);
+    EXPECT_EQ(ui.display_config().battle_virt_w, bfe::kBattleWideVirtW);
+    EXPECT_EQ(mem.read32(0x003AAD74u), 0x44540000u); // 848.0f
+
+    // 6. Transient sub_st (e.g. sub_st=1/3 fade/script) during event battle stays AdvNormal even if g_in_adv_story==false
+    mem.write32(0x002e2bacu, 1u);
+    {
+        bfe::SceneMode mode = bfe::SceneMode::Other;
+        bool backlog = false;
+        bfe::detect_game_scene(&mem, mode, backlog);
+        EXPECT_EQ(mode == bfe::SceneMode::AdvNormal, true);
+    }
+    bfe::reset_scene_detector_state();
+}
+
+void test_adv_turbo_jump() {
+    bfe::AppUiController ui;
+    ui.init("", "");
+    ui.set_scene_state(bfe::SceneMode::Other, false);
+
+    // 1. R1 + RIGHT outside ADV normal does not trigger turbo jump
+    uint16_t out = ui.process_pad_input(bfe::PS2_BTN_R1 | bfe::PS2_BTN_RIGHT);
+    EXPECT_EQ(ui.is_adv_jump_active(), false);
+    EXPECT_EQ(out, static_cast<uint16_t>(bfe::PS2_BTN_R1 | bfe::PS2_BTN_RIGHT));
+    ui.process_pad_input(0);
+
+    // 2. R1 + RIGHT in normal ADV starts turbo jump and drives R1 (+ initial 3-frame CIRCLE pulse)
+    ui.set_scene_state(bfe::SceneMode::AdvNormal, false);
+    out = ui.process_pad_input(bfe::PS2_BTN_R1 | bfe::PS2_BTN_RIGHT);
+    EXPECT_EQ(ui.is_adv_jump_active(), true);
+    EXPECT_EQ(out, static_cast<uint16_t>(bfe::PS2_BTN_R1 | bfe::PS2_BTN_CIRCLE));
+    out = ui.process_pad_input(0);
+    EXPECT_EQ(out, static_cast<uint16_t>(bfe::PS2_BTN_R1 | bfe::PS2_BTN_CIRCLE));
+    out = ui.process_pad_input(0);
+    EXPECT_EQ(out, static_cast<uint16_t>(bfe::PS2_BTN_R1 | bfe::PS2_BTN_CIRCLE));
+    out = ui.process_pad_input(0);
+    EXPECT_EQ(out, bfe::PS2_BTN_R1);
+
+    // 3. CIRCLE cancels turbo jump and is suppressed until released
+    out = ui.process_pad_input(bfe::PS2_BTN_CIRCLE);
+    EXPECT_EQ(ui.is_adv_jump_active(), false);
+    EXPECT_EQ((out & bfe::PS2_BTN_CIRCLE) == 0u, true);
+    EXPECT_EQ(ui.display_config().overlay.toast_text == "JUMP CANCELLED", true);
+    out = ui.process_pad_input(bfe::PS2_BTN_CIRCLE);
+    EXPECT_EQ((out & bfe::PS2_BTN_CIRCLE) == 0u, true);
+    ui.process_pad_input(0);
+
+    // 4. CROSS cancels turbo jump and is suppressed until released (no accidental rewind)
+    ui.process_pad_input(bfe::PS2_BTN_R1 | bfe::PS2_BTN_RIGHT);
+    EXPECT_EQ(ui.is_adv_jump_active(), true);
+    ui.process_pad_input(0);
+    out = ui.process_pad_input(bfe::PS2_BTN_CROSS);
+    EXPECT_EQ(ui.is_adv_jump_active(), false);
+    EXPECT_EQ((out & bfe::PS2_BTN_CROSS) == 0u, true);
+    ui.process_pad_input(0);
+
+    // 5. Second R1 + RIGHT toggles jump off and suppresses raw R1 until released
+    ui.process_pad_input(bfe::PS2_BTN_R1 | bfe::PS2_BTN_RIGHT);
+    EXPECT_EQ(ui.is_adv_jump_active(), true);
+    ui.process_pad_input(0);
+    out = ui.process_pad_input(bfe::PS2_BTN_R1 | bfe::PS2_BTN_RIGHT);
+    EXPECT_EQ(ui.is_adv_jump_active(), false);
+    EXPECT_EQ(out, 0u);
+    out = ui.process_pad_input(bfe::PS2_BTN_R1);
+    EXPECT_EQ((out & bfe::PS2_BTN_R1) == 0u, true);
+    ui.process_pad_input(0);
+
+    // 6. Stop-reason detection across ADV states, event battle, choice, setup menu, and OPEN COMBAT battle
+    bfe::EeMemory mem;
+    constexpr uint32_t kMenuObj = 0x00410000u;
+    constexpr uint32_t kSaveObj = 0x00420000u;
+    mem.write32(0x002e2908u, kMenuObj);
+    mem.write16(kMenuObj + 34u, 0u);
+    mem.write32(bfe::adv_addr::kSaveObjPtr, kSaveObj);
+    mem.write32(0x00299c44u, 0u);
+    mem.write32(bfe::adv_addr::kMainState, 0u);
+    mem.write32(bfe::adv_addr::kSubState, 2u); // Normal text wait
+    EXPECT_EQ(bfe::hle_check_adv_jump_stop_reason(&mem) == bfe::AdvJumpStopReason::None, true);
+
+    // Event-battle dive (main_st=11, sub_st=39, in_battle=0) MUST continue jumping
+    mem.write32(bfe::adv_addr::kMainState, 11u);
+    mem.write32(bfe::adv_addr::kSubState, 39u);
+    EXPECT_EQ(bfe::hle_check_adv_jump_stop_reason(&mem) == bfe::AdvJumpStopReason::None, true);
+
+    // Choice prompt (sub_st=9 or sel_ptr!=0) -> Choice
+    mem.write32(bfe::adv_addr::kMainState, 0u);
+    mem.write32(bfe::adv_addr::kSubState, 9u);
+    EXPECT_EQ(bfe::hle_check_adv_jump_stop_reason(&mem) == bfe::AdvJumpStopReason::Choice, true);
+    mem.write32(bfe::adv_addr::kSubState, 2u);
+    mem.write32(bfe::adv_addr::kSelObjPtr, 0x00430000u);
+    EXPECT_EQ(bfe::hle_check_adv_jump_stop_reason(&mem) == bfe::AdvJumpStopReason::Choice, true);
+    mem.write32(bfe::adv_addr::kSelObjPtr, 0u);
+
+    // Setup / briefing / weapon menus -> SetupMenu
+    mem.write32(bfe::adv_addr::kModalObjPtr, 0x00440000u);
+    EXPECT_EQ(bfe::hle_check_adv_jump_stop_reason(&mem) == bfe::AdvJumpStopReason::SetupMenu, true);
+    mem.write32(bfe::adv_addr::kModalObjPtr, 0u);
+    mem.write32(bfe::adv_addr::kSubState, 27u);
+    EXPECT_EQ(bfe::hle_check_adv_jump_stop_reason(&mem) == bfe::AdvJumpStopReason::SetupMenu, true);
+    mem.write32(bfe::adv_addr::kSubState, 20u);
+    EXPECT_EQ(bfe::hle_check_adv_jump_stop_reason(&mem) == bfe::AdvJumpStopReason::SetupMenu, true);
+    mem.write32(bfe::adv_addr::kSubState, 41u);
+    EXPECT_EQ(bfe::hle_check_adv_jump_stop_reason(&mem) == bfe::AdvJumpStopReason::SetupMenu, true);
+
+    // Standalone save / Movie / Title / Full Battle (OPEN COMBAT)
+    mem.write32(bfe::adv_addr::kSubState, 38u);
+    EXPECT_EQ(bfe::hle_check_adv_jump_stop_reason(&mem) == bfe::AdvJumpStopReason::SaveScreen, true);
+    mem.write32(bfe::adv_addr::kSubState, 17u);
+    EXPECT_EQ(bfe::hle_check_adv_jump_stop_reason(&mem) == bfe::AdvJumpStopReason::Movie, true);
+    mem.write32(bfe::adv_addr::kSubState, 19u);
+    EXPECT_EQ(bfe::hle_check_adv_jump_stop_reason(&mem) == bfe::AdvJumpStopReason::SceneExit, true);
+    mem.write32(bfe::adv_addr::kSubState, 2u);
+    mem.write32(0x00299c44u, 1u); // Full battle (OPEN COMBAT)
+    EXPECT_EQ(bfe::hle_check_adv_jump_stop_reason(&mem) == bfe::AdvJumpStopReason::Battle, true);
+    mem.write32(0x00299c44u, 0u);
+
+    // 7. Unread text ALWAYS stops turbo jump even when game's Skip-All option (kSysSkipAllConfig==0) is enabled;
+    //    read lines (native or cross-route) keep jumping and fast-forward VSync / skip GPU draws.
+    bfe::GsState gs;
+    bfe::HleConfig hcfg{};
+    hcfg.ui = &ui;
+    hcfg.gs = &gs;
+    bfe::hle_init(hcfg);
+    bfe::reset_scene_detector_state();
+    bfe::hle_adv_read_text_manager().reset();
+
+    bfe::CpuContext ctx;
+    ctx.mem = &mem;
+    mem.write16(bfe::adv_read_addr::kSysSkipAllConfig, 0u); // Game set to Skip All!
+    mem.write32(kSaveObj + bfe::adv_read_addr::kSaveOffScenarioId, 10u);
+    mem.write16(bfe::adv_read_addr::kSysReadMaxArray + 10u * 2u, 5u); // cmd_idx < 5 is native read
+
+    constexpr uint32_t kTextAddr = 0x00450000u;
+    const char* read_line = "This is a previously read dialogue line.";
+    for (size_t i = 0; read_line[i]; ++i) mem.write8(kTextAddr + static_cast<uint32_t>(i), static_cast<uint8_t>(read_line[i]));
+    mem.write8(kTextAddr + static_cast<uint32_t>(std::strlen(read_line)), 0u);
+
+    ui.start_adv_jump();
+    EXPECT_EQ(ui.is_adv_jump_active(), true);
+
+    // Native read line (cmd_idx=2 < 5): jump continues
+    mem.write32(kSaveObj + bfe::adv_read_addr::kSaveOffCmdIdx, 2u);
+    ctx.set_u32(4, 101u);
+    ctx.set_u32(5, kTextAddr);
+    bfe::hle_adv_push_backlog(ctx);
+    EXPECT_EQ(ui.is_adv_jump_active(), true);
+
+    // VSync fast-forward: frames 1..15 skip real VSync & enable gs.skip_draw(), frame 16 renders normally
+    const uint64_t vsync_before = bfe::hle_get_stats().vsync_count;
+    for (int f = 1; f <= 15; ++f) {
+        mem.write32(kSaveObj + bfe::adv_read_addr::kSaveOffCmdIdx, static_cast<uint32_t>(2 + f));
+        EXPECT_EQ(bfe::try_invoke_hle(ctx, 0x001f7e78u), true);
+        EXPECT_EQ(gs.skip_draw(), true);
+    }
+    EXPECT_EQ(bfe::hle_get_stats().vsync_count, vsync_before); // 15 fast frames skipped real VSync
+    mem.write32(kSaveObj + bfe::adv_read_addr::kSaveOffCmdIdx, 20u);
+    EXPECT_EQ(bfe::try_invoke_hle(ctx, 0x001f7e78u), true); // 16th frame presents UI/toast
+    EXPECT_EQ(gs.skip_draw(), false);
+    EXPECT_EQ(bfe::hle_get_stats().vsync_count, vsync_before + 1u);
+
+    // Now simulate an UNREAD line (cmd_idx=25 >= 5, not in cross-route DB) while Skip-All==0
+    gs.set_skip_draw(true);
+    mem.write8(0x002e2bc1u, 1u);
+    mem.write8(bfe::adv_addr::kSkipHoldFlag, 1u);
+    mem.write8(bfe::adv_addr::kSkipToggleFlag, 1u);
+    const char* unread_line = "Brand new unseen dialogue text that must stop the jump!";
+    for (size_t i = 0; unread_line[i]; ++i) mem.write8(kTextAddr + static_cast<uint32_t>(i), static_cast<uint8_t>(unread_line[i]));
+    mem.write8(kTextAddr + static_cast<uint32_t>(std::strlen(unread_line)), 0u);
+    mem.write32(kSaveObj + bfe::adv_read_addr::kSaveOffCmdIdx, 25u);
+    ctx.set_u32(4, 102u);
+    ctx.set_u32(5, kTextAddr);
+    bfe::hle_adv_push_backlog(ctx);
+
+    EXPECT_EQ(ui.is_adv_jump_active(), false);
+    EXPECT_EQ(gs.skip_draw(), false);
+    EXPECT_EQ(mem.read8(0x002e2bc1u), 0u);
+    EXPECT_EQ(mem.read8(bfe::adv_addr::kSkipHoldFlag), 0u);
+    EXPECT_EQ(mem.read8(bfe::adv_addr::kSkipToggleFlag), 0u);
+    EXPECT_EQ(ui.display_config().overlay.toast_text == "UNREAD TEXT - JUMP STOPPED", true);
+
+    bfe::reset_scene_detector_state();
+}
+
+void test_event_battle_camera_clamp_widescreen() {
+    bfe::EeMemory mem;
+    constexpr uint32_t kVpAddr     = 0x00400000u;
+    constexpr uint32_t kBoundsAddr = 0x00401000u;
+
+    // Set map bounds pointer *(0x00341a84) -> kBoundsAddr
+    // Real RYAN11.BIN chapter 10 room bounds: right edge = 2928 (max_x = 2608 at 4:3, 2504 at 848px wide)
+    mem.write32(0x00341a84u, kBoundsAddr);
+    mem.write32(kBoundsAddr + 0u,  0u);     // left
+    mem.write32(kBoundsAddr + 4u,  0u);     // top
+    mem.write32(kBoundsAddr + 8u,  2928u);  // right
+    mem.write32(kBoundsAddr + 12u, 2000u);  // bottom
+
+    // Normal 1x zoom (zoom_x = zoom_y = 256), widescreen half_w = 424, half_h = 240
+    mem.write32(kVpAddr + 244u, 256u);
+    mem.write32(kVpAddr + 248u, 256u);
+    mem.write16(kVpAddr + 40u,  424u);
+    mem.write16(kVpAddr + 42u,  240u);
+
+    // 1. Right-edge target within 4:3 bounds (2560 <= 2608) but beyond 848px widescreen clamp (2504)
+    int32_t tx = 2560, ty = 1250;
+    bfe::clamp_battle_camera_target(&mem, kVpAddr, tx, ty);
+    EXPECT_EQ(tx, 2504);
+    EXPECT_EQ(ty, 1250);
+
+    // 2. Left-edge target within 4:3 bounds (360 >= 320) but beyond 848px widescreen clamp (424)
+    tx = 360; ty = 100;
+    bfe::clamp_battle_camera_target(&mem, kVpAddr, tx, ty);
+    EXPECT_EQ(tx, 424);
+    EXPECT_EQ(ty, 240);
+
+    // 3. Interior target remains unchanged
+    tx = 1500; ty = 1000;
+    bfe::clamp_battle_camera_target(&mem, kVpAddr, tx, ty);
+    EXPECT_EQ(tx, 1500);
+    EXPECT_EQ(ty, 1000);
+
+    // 4. Zoomed viewport (zoom_x != 256): half_w = vp+24 - ((vp+32 - vp+48) >> 1)
+    mem.write32(kVpAddr + 244u, 512u);
+    mem.write32(kVpAddr + 32u,  848u);
+    mem.write32(kVpAddr + 48u,  424u);
+    mem.write32(kVpAddr + 36u,  480u);
+    mem.write32(kVpAddr + 52u,  240u);
+    mem.write16(kVpAddr + 24u,  424u); // half_w = 424 - 212 = 212
+    mem.write16(kVpAddr + 26u,  240u); // half_h = 240 - 120 = 120
+    tx = 2800; ty = 1950;
+    bfe::clamp_battle_camera_target(&mem, kVpAddr, tx, ty);
+    EXPECT_EQ(tx, 2928 - 212);
+    EXPECT_EQ(ty, 2000 - 120);
+
+    // 5. Narrow map (width < 848 -> min_x > max_x): func_001c1830 applies min then max, yielding max_x
+    mem.write32(kVpAddr + 244u, 256u);
+    mem.write32(kVpAddr + 248u, 256u);
+    mem.write32(kBoundsAddr + 8u, 640u); // min_x = 424, max_x = 216
+    tx = 320; ty = 500;
+    bfe::clamp_battle_camera_target(&mem, kVpAddr, tx, ty);
+    EXPECT_EQ(tx, 216);
+    EXPECT_EQ(ty, 500);
+}
+
+void test_audio_adxt_stop_and_destroy_frees_memory() {
+    // Build a valid minimal CRI ADX v3 2ch 44.1kHz stream (64 blocks = 2048 samples)
+    constexpr uint32_t kDataOff = 44u;
+    constexpr uint32_t kBlocks  = 64u;
+    constexpr uint32_t kTotalSamples = kBlocks * 32u;
+    std::vector<uint8_t> adx(kDataOff + kBlocks * 18u * 2u, 0u);
+    adx[0] = 0x80u; adx[1] = 0x00u;
+    adx[2] = 0x00u; adx[3] = static_cast<uint8_t>(kDataOff - 4u);
+    adx[4] = 3u;    // ADX standard
+    adx[5] = 18u;   // block_size
+    adx[6] = 4u;    // bitdepth
+    adx[7] = 2u;    // channels
+    // sample_rate = 44100 (0x0000AC44)
+    adx[8] = 0x00u; adx[9] = 0x00u; adx[10] = 0xACu; adx[11] = 0x44u;
+    // total_samples
+    adx[12] = static_cast<uint8_t>((kTotalSamples >> 24) & 0xFFu);
+    adx[13] = static_cast<uint8_t>((kTotalSamples >> 16) & 0xFFu);
+    adx[14] = static_cast<uint8_t>((kTotalSamples >> 8)  & 0xFFu);
+    adx[15] = static_cast<uint8_t>(kTotalSamples & 0xFFu);
+    adx[16] = 0x01u; adx[17] = 0xF4u; // hp_freq = 500 Hz
+    adx[18] = 3u;    // version 3
+
+    bfe::AudioMixer mixer;
+    mixer.init(false);
+
+    // 1. Start on handle 0x7F200000 -> allocated bytes > 0, stat == 3 (PLAYING)
+    EXPECT_EQ(mixer.adxt_start_mem(0x7F200000u, adx.data(), adx.size()), true);
+    EXPECT_EQ(mixer.adxt_stream_count(), size_t(1));
+    EXPECT_EQ(mixer.adxt_allocated_bytes() >= adx.size(), true);
+    EXPECT_EQ(mixer.adxt_get_stat(0x7F200000u), 3);
+
+    // 2. Stop releases track buffers while preserving PLAYEND stat (5)
+    mixer.adxt_stop(0x7F200000u);
+    EXPECT_EQ(mixer.adxt_get_stat(0x7F200000u), 5);
+    EXPECT_EQ(mixer.adxt_allocated_bytes(), size_t(0));
+
+    // 3. Destroy removes stream entry completely (stat == 0)
+    mixer.adxt_destroy(0x7F200000u);
+    EXPECT_EQ(mixer.adxt_stream_count(), size_t(0));
+    EXPECT_EQ(mixer.adxt_get_stat(0x7F200000u), 0);
+
+    // 4. Repeated create/play/destroy cycles across fresh handles must not leak
+    for (uint32_t i = 0; i < 10u; ++i) {
+        uint32_t h = 0x7F200010u + i * 0x10u;
+        EXPECT_EQ(mixer.adxt_start_mem(h, adx.data(), adx.size()), true);
+        EXPECT_EQ(mixer.adxt_stream_count(), size_t(1));
+        mixer.adxt_destroy(h);
+        EXPECT_EQ(mixer.adxt_stream_count(), size_t(0));
+        EXPECT_EQ(mixer.adxt_allocated_bytes(), size_t(0));
+    }
+
+    mixer.shutdown();
+}
+
 } // namespace
 
 int main() {
@@ -3487,6 +3902,10 @@ int main() {
     run_test("weapon_dev_chart_and_gotf_font", test_weapon_dev_chart_and_gotf_font);
     run_test("adv_cross_route_read_skip", test_adv_cross_route_read_skip);
     run_test("boot_logo_skip_fast_save_and_dive_wide", test_boot_logo_skip_fast_save_and_dive_wide);
+    run_test("event_battle_cg_overlay_16_9", test_event_battle_cg_overlay_16_9);
+    run_test("adv_turbo_jump", test_adv_turbo_jump);
+    run_test("event_battle_camera_clamp_widescreen", test_event_battle_camera_clamp_widescreen);
+    run_test("audio_adxt_stop_and_destroy_frees_memory", test_audio_adxt_stop_and_destroy_frees_memory);
     std::printf("Results: %d passed, %d failed\n", g_passed, g_failed);
     return (g_failed == 0) ? 0 : 1;
 }

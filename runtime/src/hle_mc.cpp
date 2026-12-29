@@ -289,15 +289,22 @@ void hle_sceMcRead(CpuContext& ctx) {
         ctx.set_s32(2, 0);
         return;
     }
-    std::vector<uint8_t> tmp(static_cast<size_t>(size), 0);
+    uint8_t chunk[16384];
     it->second.stream.clear();
-    it->second.stream.read(reinterpret_cast<char*>(tmp.data()), size);
-    int32_t got = static_cast<int32_t>(it->second.stream.gcount());
-    for (int32_t i = 0; i < got; ++i) {
-        ctx.mem->write8(buf + static_cast<uint32_t>(i), tmp[static_cast<size_t>(i)]);
+    int32_t total_got = 0;
+    while (total_got < size) {
+        int32_t step = std::min<int32_t>(static_cast<int32_t>(sizeof(chunk)), size - total_got);
+        it->second.stream.read(reinterpret_cast<char*>(chunk), step);
+        int32_t got = static_cast<int32_t>(it->second.stream.gcount());
+        if (got <= 0) break;
+        for (int32_t i = 0; i < got; ++i) {
+            ctx.mem->write8(buf + static_cast<uint32_t>(total_got + i), chunk[static_cast<size_t>(i)]);
+        }
+        total_got += got;
+        if (got < step) break;
     }
-    std::printf("[MC] Read(fd=%d, size=%d) -> %d bytes\n", fd, size, got);
-    g_mc_last_res = got;
+    std::printf("[MC] Read(fd=%d, size=%d) -> %d bytes\n", fd, size, total_got);
+    g_mc_last_res = total_got;
     ctx.set_s32(2, 0);
 }
 
@@ -312,12 +319,17 @@ void hle_sceMcWrite(CpuContext& ctx) {
         ctx.set_s32(2, 0);
         return;
     }
-    std::vector<uint8_t> tmp(static_cast<size_t>(size), 0);
-    for (int32_t i = 0; i < size; ++i) {
-        tmp[static_cast<size_t>(i)] = ctx.mem->read8(buf + static_cast<uint32_t>(i));
-    }
+    uint8_t chunk[16384];
     it->second.stream.clear();
-    it->second.stream.write(reinterpret_cast<const char*>(tmp.data()), size);
+    int32_t written = 0;
+    while (written < size) {
+        int32_t step = std::min<int32_t>(static_cast<int32_t>(sizeof(chunk)), size - written);
+        for (int32_t i = 0; i < step; ++i) {
+            chunk[static_cast<size_t>(i)] = ctx.mem->read8(buf + static_cast<uint32_t>(written + i));
+        }
+        it->second.stream.write(reinterpret_cast<const char*>(chunk), step);
+        written += step;
+    }
     it->second.stream.flush();
     std::printf("[MC] Write(fd=%d, size=%d) -> OK\n", fd, size);
     g_mc_last_res = size;

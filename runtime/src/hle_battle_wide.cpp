@@ -1,5 +1,6 @@
 #include "hle.h"
 #include "recomp_runtime.h"
+#include <algorithm>
 #include <cstring>
 
 namespace bfe {
@@ -556,20 +557,28 @@ L_001c2610:
     ctx.set_s32(14, ctx.s32(14) >> 4);
     ctx.set_u32(17, ctx.u32(14) << 4);
     ctx.set_u32(15, ctx.u32(15) + ctx.u32(11));
-    ee_w16_ram(_ram, (ctx.u32(29) + static_cast<uint32_t>(16)), static_cast<uint16_t>(ctx.u32(17)));
     ctx.set_s32(15, ctx.s32(15) >> 4);
     ctx.set_u32(21, ctx.u32(15) << 4);
-    ee_w16_ram(_ram, (ctx.u32(29) + static_cast<uint32_t>(18)), static_cast<uint16_t>(ctx.u32(21)));
-    ctx.set_u64(15, ee_r16(_ram, _mem, (ctx.u32(19) + static_cast<uint32_t>(16))));
-    ctx.set_u32(15, ctx.u32(15) + ctx.u32(17));
-    ctx.set_u32(15, ctx.u32(15) + static_cast<uint32_t>(16));
-    ee_w16_ram(_ram, (ctx.u32(29) + static_cast<uint32_t>(20)), static_cast<uint16_t>(ctx.u32(15)));
-    ctx.set_u64(14, ee_r16(_ram, _mem, (ctx.u32(19) + static_cast<uint32_t>(20))));
-    ctx.set_u32(14, ctx.u32(14) + ctx.u32(21));
-    ctx.set_u32(14, ctx.u32(14) + static_cast<uint32_t>(16));
+    // Expand the map-object clip rect by +/-128px around the viewport while keeping r17/r21
+    // unchanged as the draw-origin anchor. Without this margin, map structures (walls/buildings/
+    // floor props) get clipped to 16px screen edges every scroll frame, mutating their UVs & size
+    // and breaking 60fps quad interpolation at screen borders (causing edge block flicker/stutter).
+    // Offscreen chunks are still culled cleanly by H3D's viewport cull limits in func_0010e8d4.
+    constexpr int32_t kObjClipMargin = 128;
+    const int32_t obj_vp_w = static_cast<int32_t>(ee_r16(_ram, _mem, (ctx.u32(19) + static_cast<uint32_t>(16))));
+    const int32_t obj_vp_h = static_cast<int32_t>(ee_r16(_ram, _mem, (ctx.u32(19) + static_cast<uint32_t>(20))));
+    const int32_t clip_x0 = std::max<int32_t>(-32768, ctx.s32(17) - kObjClipMargin);
+    const int32_t clip_y0 = std::max<int32_t>(-32768, ctx.s32(21) - kObjClipMargin);
+    const int32_t clip_x1 = std::min<int32_t>(32767, ctx.s32(17) + obj_vp_w + 16 + kObjClipMargin);
+    const int32_t clip_y1 = std::min<int32_t>(32767, ctx.s32(21) + obj_vp_h + 16 + kObjClipMargin);
+    ee_w16_ram(_ram, (ctx.u32(29) + static_cast<uint32_t>(16)), static_cast<uint16_t>(static_cast<int16_t>(clip_x0)));
+    ee_w16_ram(_ram, (ctx.u32(29) + static_cast<uint32_t>(18)), static_cast<uint16_t>(static_cast<int16_t>(clip_y0)));
+    ee_w16_ram(_ram, (ctx.u32(29) + static_cast<uint32_t>(20)), static_cast<uint16_t>(static_cast<int16_t>(clip_x1)));
+    ctx.set_u32(15, static_cast<uint32_t>(clip_x1));
+    ctx.set_u32(14, static_cast<uint32_t>(clip_y1));
     {
         bool _taken = (ctx.s64(13) <= 0);
-        ee_w16_ram(_ram, (ctx.u32(29) + static_cast<uint32_t>(22)), static_cast<uint16_t>(ctx.u32(14)));
+        ee_w16_ram(_ram, (ctx.u32(29) + static_cast<uint32_t>(22)), static_cast<uint16_t>(static_cast<int16_t>(clip_y1)));
         if (_taken) { goto L_001c28a8; }
     }
 L_001c2694:
@@ -751,6 +760,98 @@ L_001c28a8:
     ctx.f[21].u = ee_r32_ram(_ram, (ctx.u32(29) + static_cast<uint32_t>(372)));
     ctx.f[20].u = ee_r32_ram(_ram, (ctx.u32(29) + static_cast<uint32_t>(368)));
     ctx.set_u32(29, ctx.u32(29) + static_cast<uint32_t>(384));
+}
+
+void clamp_battle_camera_target(EeMemory* mem, uint32_t vp, int32_t& target_x, int32_t& target_y) {
+    if (!mem || vp < 0x00100000u || vp + 256u > EeMemory::MAIN_RAM_SIZE) return;
+    // Map boundary struct pointer used by func_001c1830: *(uint32_t*)(0x00340738 + 4940) = *(0x00341a84)
+    uint32_t bounds = mem->read32(0x00341a84u);
+    if (bounds < 0x00100000u || bounds + 16u > EeMemory::MAIN_RAM_SIZE) return;
+
+    int32_t zoom_x = static_cast<int32_t>(mem->read32(vp + 244u));
+    int32_t zoom_y = static_cast<int32_t>(mem->read32(vp + 248u));
+    int32_t half_w = 0;
+    int32_t half_h = 0;
+    if (zoom_x == 256 && zoom_y == 256) {
+        half_w = static_cast<int16_t>(mem->read16(vp + 40u));
+        half_h = static_cast<int16_t>(mem->read16(vp + 42u));
+    } else {
+        int32_t w32 = static_cast<int32_t>(mem->read32(vp + 32u));
+        int32_t w48 = static_cast<int32_t>(mem->read32(vp + 48u));
+        int32_t h36 = static_cast<int32_t>(mem->read32(vp + 36u));
+        int32_t h52 = static_cast<int32_t>(mem->read32(vp + 52u));
+        half_w = static_cast<int16_t>(mem->read16(vp + 24u)) - ((w32 - w48) >> 1);
+        half_h = static_cast<int16_t>(mem->read16(vp + 26u)) - ((h36 - h52) >> 1);
+    }
+
+    int32_t b_left   = static_cast<int32_t>(mem->read32(bounds + 0u));
+    int32_t b_top    = static_cast<int32_t>(mem->read32(bounds + 4u));
+    int32_t b_right  = static_cast<int32_t>(mem->read32(bounds + 8u));
+    int32_t b_bottom = static_cast<int32_t>(mem->read32(bounds + 12u));
+
+    int32_t min_x = b_left + half_w;
+    int32_t max_x = b_right - half_w;
+    int32_t min_y = b_top + half_h;
+    int32_t max_y = b_bottom - half_h;
+
+    // Match func_001c1830 clamp order: min first, then max.
+    if (target_x < min_x) target_x = min_x;
+    if (target_x > max_x) target_x = max_x;
+    if (target_y < min_y) target_y = min_y;
+    if (target_y > max_y) target_y = max_y;
+}
+
+void hle_event_wait_camera(CpuContext& ctx) {
+    EeMemory* const mem = ctx.mem;
+    if (!mem) {
+        ctx.set_s32(2, 1);
+        return;
+    }
+
+    const uint64_t saved_ra = ctx.u64(31);
+    const uint32_t saved_sp = ctx.u32(29);
+    const uint32_t sp = saved_sp - 16u;
+    ctx.set_u32(29, sp);
+
+    uint32_t mgr = mem->read32(0x0030a960u); // 0x00310000 - 22176
+    uint32_t vp = (mgr >= 0x00100000u && mgr + 60u <= EeMemory::MAIN_RAM_SIZE)
+        ? mem->read32(mgr + 56u) : 0u;
+
+    ctx.set_u32(4, mgr);
+    ctx.set_u32(5, sp);
+    ctx.set_u32(6, sp + 4u);
+    ctx.set_u32(31, 0x0019d264u);
+    dispatch_indirect_call(ctx, 0x001c15c8u);
+
+    int32_t target_x = static_cast<int32_t>(mem->read32(sp));
+    int32_t target_y = static_cast<int32_t>(mem->read32(sp + 4u));
+    clamp_battle_camera_target(mem, vp, target_x, target_y);
+
+    int32_t done = 0;
+    if (vp >= 0x00100000u && vp + 244u <= EeMemory::MAIN_RAM_SIZE) {
+        int32_t cur_x   = static_cast<int32_t>(mem->read32(vp + 168u));
+        int32_t cur_y   = static_cast<int32_t>(mem->read32(vp + 172u));
+        int32_t exact_y = static_cast<int32_t>(mem->read32(vp + 240u));
+        if (cur_x == target_x) {
+            if (exact_y != 0) {
+                done = (cur_y == target_y) ? 1 : 0;
+            } else {
+                int32_t tol = static_cast<int32_t>(mem->read32(vp + 232u));
+                if (target_y >= cur_y - tol && target_y <= cur_y + tol) {
+                    ctx.set_u32(4, mgr);
+                    ctx.set_s32(5, target_x);
+                    ctx.set_s32(6, target_y);
+                    ctx.set_u32(31, 0x0019d2e0u);
+                    dispatch_indirect_call(ctx, 0x001c1f40u);
+                    done = 1;
+                }
+            }
+        }
+    }
+
+    ctx.set_u32(29, saved_sp);
+    ctx.set_u64(31, saved_ra);
+    ctx.set_s32(2, done);
 }
 
 } // namespace bfe

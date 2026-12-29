@@ -157,7 +157,7 @@ bool WeaponChartData::load_from_dev_table(const uint8_t* dev_table_1512, size_t 
             const int32_t req = rd32s_le(row + static_cast<size_t>(k) * 8u + 4u);
             if (pid >= 0 && pid < kWeaponChartCount) {
                 w.prereqs[w.num_prereqs].prereq_id = pid;
-                w.prereqs[w.num_prereqs].req_count = req + kWeaponReqUsageBonus;
+                w.prereqs[w.num_prereqs].req_exp   = req + kWeaponReqExpBonus;
                 ++w.num_prereqs;
             }
         }
@@ -358,13 +358,15 @@ void WeaponChartData::read_runtime_snapshot(const EeMemory* mem, WeaponChartSnap
     uint64_t h = 0xCBF29CE484222325ull;
     for (int i = 0; i < kWeaponChartCount; ++i) {
         const uint8_t* slot = ram + kWeaponStatusArrayAddr + static_cast<size_t>(i) * 72u;
-        const int8_t  raw_st = static_cast<int8_t>(slot[0]);
-        const int8_t  lvl    = std::clamp<int8_t>(static_cast<int8_t>(slot[1]), 0, 2);
-        const int32_t usage  = std::max<int32_t>(0, rd32s_le(slot + 8u));
+        const int8_t  raw_st   = static_cast<int8_t>(slot[0]);
+        const int8_t  lvl      = std::clamp<int8_t>(static_cast<int8_t>(slot[1]), 0, 2);
+        const int32_t use_cnt  = std::max<int32_t>(0, rd32s_le(slot + 4u));
+        const int32_t dev_exp  = std::max<int32_t>(0, rd32s_le(slot + 8u));
 
         WeaponRuntimeStatus st{};
-        st.level       = lvl;
-        st.usage_count = usage;
+        st.level     = lvl;
+        st.use_count = use_cnt;
+        st.dev_exp   = dev_exp;
         if (raw_st >= 5) {
             st.state = WeaponDevState::Owned;
             ++out.owned_count;
@@ -378,27 +380,50 @@ void WeaponChartData::read_runtime_snapshot(const EeMemory* mem, WeaponChartSnap
         }
         out.status[static_cast<size_t>(i)] = st;
 
-        h ^= static_cast<uint64_t>(st.state) |
-             (static_cast<uint64_t>(static_cast<uint8_t>(st.level)) << 8) |
-             (static_cast<uint64_t>(static_cast<uint32_t>(st.usage_count)) << 16);
+        h ^= (static_cast<uint64_t>(st.state) |
+              (static_cast<uint64_t>(static_cast<uint8_t>(st.level)) << 8) |
+              (static_cast<uint64_t>(static_cast<uint32_t>(st.dev_exp)) << 16)) ^
+             (static_cast<uint64_t>(static_cast<uint32_t>(st.use_count)) << 40);
         h *= 0x100000001B3ull;
     }
     out.status_hash = h;
 }
 
-int WeaponChartData::remaining_uses(const WeaponPrereq& prereq, const WeaponChartSnapshot& snap) {
+int WeaponChartData::remaining_exp(const WeaponPrereq& prereq, const WeaponChartSnapshot& snap) {
     if (prereq.prereq_id < 0 || prereq.prereq_id >= kWeaponChartCount) return 0;
     const auto& pst = snap.status[static_cast<size_t>(prereq.prereq_id)];
-    const int rem = prereq.req_count - pst.usage_count;
+    const int rem = prereq.req_exp - pst.dev_exp;
     return rem > 0 ? rem : 0;
 }
 
-int WeaponChartData::total_remaining_uses(int weapon_id, const WeaponChartSnapshot& snap) const {
+int WeaponChartData::remaining_uses_for_exp(int32_t cur_use_count, int32_t cur_dev_exp, int32_t req_exp) {
+    int32_t exp = cur_dev_exp;
+    if (exp >= req_exp) return 0;
+    int32_t u = std::max<int32_t>(0, cur_use_count);
+    int32_t uses = 0;
+    while (exp < req_exp && u < 9) {
+        exp += (10 - u);
+        ++u;
+        ++uses;
+    }
+    if (exp < req_exp) {
+        uses += (req_exp - exp);
+    }
+    return static_cast<int>(uses);
+}
+
+int WeaponChartData::remaining_uses(const WeaponPrereq& prereq, const WeaponChartSnapshot& snap) {
+    if (prereq.prereq_id < 0 || prereq.prereq_id >= kWeaponChartCount) return 0;
+    const auto& pst = snap.status[static_cast<size_t>(prereq.prereq_id)];
+    return remaining_uses_for_exp(pst.use_count, pst.dev_exp, prereq.req_exp);
+}
+
+int WeaponChartData::total_remaining_exp(int weapon_id, const WeaponChartSnapshot& snap) const {
     if (weapon_id < 0 || weapon_id >= kWeaponChartCount) return 0;
     const auto& w = weapons_[static_cast<size_t>(weapon_id)];
     int sum = 0;
     for (int k = 0; k < w.num_prereqs; ++k) {
-        sum += remaining_uses(w.prereqs[k], snap);
+        sum += remaining_exp(w.prereqs[k], snap);
     }
     return sum;
 }

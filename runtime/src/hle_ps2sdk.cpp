@@ -221,16 +221,25 @@ void hle_sceRead(CpuContext& ctx) {
     auto& of = it->second;
     uint64_t avail = (of.pos < of.size) ? (of.size - of.pos) : 0;
     uint64_t to_read = std::min<uint64_t>(size, avail);
-    if (to_read > 0) {
-        std::vector<uint8_t> tmp(static_cast<size_t>(to_read));
-        uint64_t got = of.file.read_at(of.base_offset + of.pos, tmp.data(), tmp.size());
-        for (uint64_t i = 0; i < got; ++i) {
-            ctx.mem->write8(buf + static_cast<uint32_t>(i), tmp[static_cast<size_t>(i)]);
-        }
-        of.pos += got;
-        to_read = got;
+    if (to_read > EeMemory::MAIN_RAM_SIZE) {
+        to_read = EeMemory::MAIN_RAM_SIZE;
     }
-    ctx.set_s32(2, static_cast<int32_t>(to_read));
+    uint64_t total_got = 0;
+    if (to_read > 0) {
+        uint8_t chunk[16384];
+        while (total_got < to_read) {
+            size_t step = static_cast<size_t>(std::min<uint64_t>(sizeof(chunk), to_read - total_got));
+            uint64_t got = of.file.read_at(of.base_offset + of.pos + total_got, chunk, step);
+            if (got == 0) break;
+            for (uint64_t i = 0; i < got; ++i) {
+                ctx.mem->write8(buf + static_cast<uint32_t>(total_got + i), chunk[static_cast<size_t>(i)]);
+            }
+            total_got += got;
+            if (got < step) break;
+        }
+        of.pos += total_got;
+    }
+    ctx.set_s32(2, static_cast<int32_t>(total_got));
 }
 
 // --- libcdvd HLE ---
@@ -421,18 +430,32 @@ void hle_adxf_read_nw(CpuContext& ctx) {
     auto& h = it->second;
     uint64_t byte_off = static_cast<uint64_t>(h.pos_sct) * 2048ull;
     uint64_t req_bytes = static_cast<uint64_t>(nsct) * 2048ull;
+    if (req_bytes > EeMemory::MAIN_RAM_SIZE) {
+        req_bytes = EeMemory::MAIN_RAM_SIZE;
+    }
     uint64_t avail = (byte_off < h.size) ? (h.size - byte_off) : 0;
     uint64_t to_read = std::min<uint64_t>(req_bytes, avail);
-    std::vector<uint8_t> tmp(static_cast<size_t>(req_bytes), 0);
-    if (to_read > 0) {
+    uint8_t chunk[16384];
+    uint64_t copied = 0;
+    while (copied < to_read) {
+        size_t step = static_cast<size_t>(std::min<uint64_t>(sizeof(chunk), to_read - copied));
+        size_t got = 0;
         if (h.entry && h.entry->from_iso && g_disc_fs) {
-            g_disc_fs->read_at(*h.entry, byte_off, tmp.data(), static_cast<size_t>(to_read));
+            g_disc_fs->read_at(*h.entry, byte_off + copied, chunk, step, &got);
         } else {
-            h.file.read_at(h.base_offset + byte_off, tmp.data(), static_cast<size_t>(to_read));
+            got = static_cast<size_t>(h.file.read_at(h.base_offset + byte_off + copied, chunk, step));
         }
+        if (got < step) {
+            std::memset(chunk + got, 0, step - got);
+        }
+        for (size_t i = 0; i < step; ++i) {
+            ctx.mem->write8(buf + static_cast<uint32_t>(copied + i), chunk[i]);
+        }
+        copied += step;
     }
-    for (uint64_t i = 0; i < req_bytes; ++i) {
-        ctx.mem->write8(buf + static_cast<uint32_t>(i), tmp[i]);
+    while (copied < req_bytes) {
+        ctx.mem->write8(buf + static_cast<uint32_t>(copied), 0u);
+        ++copied;
     }
     uint32_t read_sct = static_cast<uint32_t>((to_read + 2047ull) / 2048ull);
     h.pos_sct += read_sct;
@@ -512,6 +535,10 @@ void hle_adxt_start_fname(CpuContext& ctx) {
 
 void hle_adxt_start_mem(CpuContext& ctx) {
     ++g_hle_stats.hle_call_count;
+    if (g_hle_cfg.ui && g_hle_cfg.ui->is_adv_jump_active()) {
+        ctx.set_s32(2, 0);
+        return;
+    }
     uint32_t handle = ctx.u32(4);
     uint32_t addr   = ctx.u32(5);
     if (g_hle_cfg.audio && addr != 0) {
@@ -528,6 +555,12 @@ void hle_adxt_start_mem(CpuContext& ctx) {
 void hle_adxt_stop(CpuContext& ctx) {
     ++g_hle_stats.hle_call_count;
     if (g_hle_cfg.audio) g_hle_cfg.audio->adxt_stop(ctx.u32(4));
+    ctx.set_s32(2, 0);
+}
+
+void hle_adxt_destroy(CpuContext& ctx) {
+    ++g_hle_stats.hle_call_count;
+    if (g_hle_cfg.audio) g_hle_cfg.audio->adxt_destroy(ctx.u32(4));
     ctx.set_s32(2, 0);
 }
 
@@ -561,6 +594,10 @@ void hle_adxt_pause(CpuContext& ctx) {
 // pitch is PS2 SPU2 pitch (4096 = 48kHz, 1881 = 22050Hz, 940 = 11025Hz).
 void hle_cstream_play_se(CpuContext& ctx) {
     ++g_hle_stats.hle_call_count;
+    if (g_hle_cfg.ui && g_hle_cfg.ui->is_adv_jump_active()) {
+        ctx.set_s32(2, 0);
+        return;
+    }
     int32_t se_id = ctx.s32(5);
     int32_t voice = ctx.s32(6);
     int32_t vol_l = ctx.s32(7);
@@ -710,6 +747,10 @@ uint16_t         g_prev_adv_raw_buttons = 0;
 uint16_t         g_prev_boot_logo_buttons = 0;
 int              g_backlog_close_pulse_frames = 0;
 bool             g_suppress_cross_until_release = false;
+uint64_t         g_adv_jump_frames = 0;
+uint32_t         g_adv_jump_stall_frames = 0;
+uint64_t         g_adv_jump_last_sig = 0;
+bool             g_prev_jump_touch_active = false;
 
 bool is_adv_story_anchor_sub(uint32_t sub_st) {
     // States that only occur inside active ADV story progression (never on title/logos):
@@ -745,10 +786,144 @@ void reset_scene_detector_state() {
     g_prev_boot_logo_buttons = 0;
     g_backlog_close_pulse_frames = 0;
     g_suppress_cross_until_release = false;
+    g_adv_jump_frames = 0;
+    g_adv_jump_stall_frames = 0;
+    g_adv_jump_last_sig = 0;
+    g_prev_jump_touch_active = false;
+    if (g_hle_cfg.gs) {
+        g_hle_cfg.gs->set_skip_draw(false);
+    }
 }
+
+const char* hle_adv_jump_stop_toast(AdvJumpStopReason reason) {
+    switch (reason) {
+        case AdvJumpStopReason::UnreadText: return "UNREAD TEXT - JUMP STOPPED";
+        case AdvJumpStopReason::Choice:     return "CHOICE REACHED";
+        case AdvJumpStopReason::SetupMenu:  return "SETUP MENU REACHED";
+        case AdvJumpStopReason::SaveScreen: return "SAVE SCREEN REACHED";
+        case AdvJumpStopReason::Battle:     return "BATTLE STARTED - JUMP STOPPED";
+        case AdvJumpStopReason::Movie:      return "MOVIE - JUMP STOPPED";
+        case AdvJumpStopReason::SceneExit:  return "JUMP STOPPED";
+        case AdvJumpStopReason::Stalled:    return "JUMP STOPPED";
+        case AdvJumpStopReason::None:
+        default:                            return "";
+    }
+}
+
+AdvJumpStopReason hle_check_adv_jump_stop_reason(EeMemory* mem) {
+    if (!mem) return AdvJumpStopReason::SceneExit;
+
+    // Full player-controlled battle (OPEN COMBAT): always stop.
+    // ADV embedded event-battle dialogue/dive scenes (in_battle == 0) continue jumping.
+    if (mem->read32(0x00299c44u) != 0u) {
+        return AdvJumpStopReason::Battle;
+    }
+
+    uint32_t menu_obj = mem->read32(0x002e2908u);
+    if (menu_obj < 0x00100000u || menu_obj >= EeMemory::MAIN_RAM_SIZE - 256u) {
+        return AdvJumpStopReason::SceneExit;
+    }
+
+    int16_t menu_st = static_cast<int16_t>(mem->read16(menu_obj + 34u));
+    if (menu_st != 0) {
+        return AdvJumpStopReason::SceneExit;
+    }
+
+    uint32_t main_st = mem->read32(adv_addr::kMainState);
+    uint32_t sub_st  = mem->read32(adv_addr::kSubState);
+    uint32_t sel_ptr = mem->read32(adv_addr::kSelObjPtr);
+    uint32_t mod_ptr = mem->read32(adv_addr::kModalObjPtr);
+
+    // Choice prompt
+    if (sel_ptr != 0u || sub_st == 9u) {
+        return AdvJumpStopReason::Choice;
+    }
+
+    // Setup / briefing / equipment / weapon-get menus & modal subscreens
+    if (mod_ptr != 0u || (sub_st >= 27u && sub_st <= 33u) ||
+        sub_st == 20u || sub_st == 21u || sub_st == 22u || sub_st == 24u ||
+        sub_st == 41u || sub_st == 42u || sub_st == 43u) {
+        return AdvJumpStopReason::SetupMenu;
+    }
+
+    if (sub_st == 38u) {
+        return AdvJumpStopReason::SaveScreen;
+    }
+    if (sub_st == 17u) {
+        return AdvJumpStopReason::Movie;
+    }
+
+    if (main_st == 0u) {
+        if (is_adv_story_anchor_sub(sub_st) || is_adv_story_transient_sub(sub_st) || sub_st == 39u) {
+            return AdvJumpStopReason::None;
+        }
+        return AdvJumpStopReason::SceneExit;
+    }
+
+    if (main_st == 4u || main_st == 8u || main_st == 9u ||
+        main_st == 11u || main_st == 12u || main_st == 13u ||
+        main_st == 14u || main_st == 15u) {
+        return AdvJumpStopReason::None;
+    }
+
+    return AdvJumpStopReason::SceneExit;
+}
+
+namespace {
+
+void stop_adv_jump_now(EeMemory* mem, const char* toast_msg) {
+    if (g_hle_cfg.ui) {
+        g_hle_cfg.ui->cancel_adv_jump(toast_msg ? toast_msg : "");
+    }
+    if (g_hle_cfg.touch) {
+        g_hle_cfg.touch->cancel_skip();
+    }
+    if (g_hle_cfg.gs) {
+        g_hle_cfg.gs->set_skip_draw(false);
+    }
+    g_adv_jump_frames = 0;
+    g_adv_jump_stall_frames = 0;
+    g_adv_jump_last_sig = 0;
+    if (mem) {
+        mem->write8(0x002e2bc1u, 0u);
+        mem->write8(adv_addr::kSkipHoldFlag, 0u);
+        mem->write8(adv_addr::kSkipToggleFlag, 0u);
+    }
+}
+
+uint64_t compute_adv_progress_sig(EeMemory* mem) {
+    if (!mem) return 0;
+    uint32_t main_st = mem->read32(adv_addr::kMainState);
+    uint32_t sub_st  = mem->read32(adv_addr::kSubState);
+    uint32_t sid     = 0xFFFFu;
+    uint32_t cmd_idx = 0xFFFFu;
+    uint32_t save_obj = mem->read32(adv_addr::kSaveObjPtr);
+    if (save_obj != 0u && save_obj + adv_read_addr::kSaveOffCmdIdx + 4u <= EeMemory::MAIN_RAM_SIZE) {
+        sid     = mem->read32(save_obj + adv_read_addr::kSaveOffScenarioId) & 0xFFFFu;
+        cmd_idx = mem->read32(save_obj + adv_read_addr::kSaveOffCmdIdx) & 0xFFFFu;
+    }
+    return (static_cast<uint64_t>(sid) << 48) |
+           (static_cast<uint64_t>(cmd_idx) << 32) |
+           (static_cast<uint64_t>(main_st & 0xFFFFu) << 16) |
+           static_cast<uint64_t>(sub_st & 0xFFFFu);
+}
+
+} // namespace
 
 bool hle_is_event_battle_active() {
     return g_event_battle_active;
+}
+
+bool hle_has_active_adv_bg(EeMemory* mem) {
+    if (!mem) return false;
+    uint32_t bg_obj = mem->read32(adv_addr::kBgObjPtr);
+    if (bg_obj < 0x00100000u || bg_obj + 92u > EeMemory::MAIN_RAM_SIZE) {
+        return false;
+    }
+    // func_0014dba8 stores kBgObjPtr even when bg_id < 0, leaving *(bg_obj + 4) == 0.
+    // Only treat as an active full-screen 1-sheet CG/background when its main texture is loaded.
+    uint32_t bg_tex = mem->read32(bg_obj + 4u);
+    return (bg_tex >= 0x00100000u && bg_tex < EeMemory::MAIN_RAM_SIZE);
 }
 
 void detect_game_scene(EeMemory* mem, SceneMode& out_mode, bool& out_backlog) {
@@ -822,7 +997,7 @@ void detect_game_scene(EeMemory* mem, SceneMode& out_mode, bool& out_backlog) {
         } else if (is_adv_story_anchor_sub(sub_st)) {
             g_in_adv_story = true;
             out_mode = SceneMode::AdvNormal;
-        } else if (g_in_adv_story && is_adv_story_transient_sub(sub_st)) {
+        } else if ((g_in_adv_story || g_event_battle_active) && is_adv_story_transient_sub(sub_st)) {
             out_mode = SceneMode::AdvNormal;
         } else {
             // Title screen (sub_st == 19), OP/event movie (sub_st == 17), gallery/subscreens,
@@ -1025,24 +1200,30 @@ void hle_adv_push_backlog(CpuContext& ctx) {
         DialogueEvalResult eval = g_adv_read_text.on_dialogue_shown(
             voice_id, text, scenario_id, cmd_idx, native_read, cross_enabled, !is_restoring);
 
+        const bool ui_was_jump = (g_hle_cfg.ui && g_hle_cfg.ui->is_adv_jump_active());
         if (!is_restoring && !eval.effective_read) {
-            const int16_t skip_all_cfg =
-                static_cast<int16_t>(ctx.mem->read16(adv_read_addr::kSysSkipAllConfig));
-            // 0 = Skip All (game option), non-0 = Read Only
-            if (skip_all_cfg != 0) {
-                const bool ui_was_skip    = (g_hle_cfg.ui && g_hle_cfg.ui->is_adv_skip_active());
-                const bool touch_was_skip = (g_hle_cfg.touch && g_hle_cfg.touch->is_skip_active());
-                const bool game_was_skip  = (ctx.mem->read8(adv_addr::kSkipToggleFlag) != 0u);
-                // Immediately clear active in-frame skip flags so the newly displayed unread line
-                // cannot be skipped through on the same frame.
-                ctx.mem->write8(0x002e2bc1u, 0u);
-                ctx.mem->write8(adv_addr::kSkipHoldFlag, 0u);
-                if (ui_was_skip || touch_was_skip || game_was_skip) {
-                    if (g_hle_cfg.ui) g_hle_cfg.ui->cancel_adv_skip();
-                    if (g_hle_cfg.touch) g_hle_cfg.touch->cancel_skip();
-                    ctx.mem->write8(adv_addr::kSkipToggleFlag, 0u);
-                    if (g_hle_cfg.ui) {
-                        g_hle_cfg.ui->show_toast("UNREAD TEXT - SKIP STOPPED", 60);
+            if (ui_was_jump) {
+                // Turbo jump ALWAYS stops on unread text regardless of the game's Skip-All option.
+                stop_adv_jump_now(ctx.mem, hle_adv_jump_stop_toast(AdvJumpStopReason::UnreadText));
+            } else {
+                const int16_t skip_all_cfg =
+                    static_cast<int16_t>(ctx.mem->read16(adv_read_addr::kSysSkipAllConfig));
+                // 0 = Skip All (game option), non-0 = Read Only
+                if (skip_all_cfg != 0) {
+                    const bool ui_was_skip    = (g_hle_cfg.ui && g_hle_cfg.ui->is_adv_skip_active());
+                    const bool touch_was_skip = (g_hle_cfg.touch && g_hle_cfg.touch->is_skip_active());
+                    const bool game_was_skip  = (ctx.mem->read8(adv_addr::kSkipToggleFlag) != 0u);
+                    // Immediately clear active in-frame skip flags so the newly displayed unread line
+                    // cannot be skipped through on the same frame.
+                    ctx.mem->write8(0x002e2bc1u, 0u);
+                    ctx.mem->write8(adv_addr::kSkipHoldFlag, 0u);
+                    if (ui_was_skip || touch_was_skip || game_was_skip) {
+                        if (g_hle_cfg.ui) g_hle_cfg.ui->cancel_adv_skip();
+                        if (g_hle_cfg.touch) g_hle_cfg.touch->cancel_skip();
+                        ctx.mem->write8(adv_addr::kSkipToggleFlag, 0u);
+                        if (g_hle_cfg.ui) {
+                            g_hle_cfg.ui->show_toast("UNREAD TEXT - SKIP STOPPED", 60);
+                        }
                     }
                 }
             }
@@ -1054,7 +1235,11 @@ void hle_adv_push_backlog(CpuContext& ctx) {
     register_hle_hook(adv_addr::kFuncPushBacklog, hle_adv_push_backlog, "adv_push_backlog");
 
     g_adv_rewind.snap_open_windows_if_needed(ctx);
-    if (!g_event_battle_active) {
+    if (g_hle_cfg.ui && g_hle_cfg.ui->is_adv_jump_active()) {
+        // Keep rewind snapshots aligned with backlog by clearing skipped lines;
+        // once jump stops (e.g., on unread text), subsequent lines are captured normally.
+        g_adv_rewind.clear();
+    } else if (!g_event_battle_active) {
         g_adv_rewind.schedule_capture(voice_id, text);
     }
 }
@@ -1355,6 +1540,44 @@ void hle_vsync(CpuContext& ctx) {
     g_pending_extra_vsyncs = 0;
 
     if (g_hle_cfg.ui && ctx.mem) {
+        // Handle ADV Turbo Jump fast-forwarding (15/16 frames skip real VSync & GPU draw)
+        if (g_hle_cfg.ui->is_adv_jump_active()) {
+            AdvJumpStopReason stop_reason = hle_check_adv_jump_stop_reason(ctx.mem);
+            if (stop_reason == AdvJumpStopReason::None) {
+                uint64_t sig = compute_adv_progress_sig(ctx.mem);
+                if (sig == g_adv_jump_last_sig) {
+                    ++g_adv_jump_stall_frames;
+                    if (g_adv_jump_stall_frames >= 360u) {
+                        stop_reason = AdvJumpStopReason::Stalled;
+                    }
+                } else {
+                    g_adv_jump_last_sig = sig;
+                    g_adv_jump_stall_frames = 0;
+                }
+            }
+            if (stop_reason != AdvJumpStopReason::None) {
+                stop_adv_jump_now(ctx.mem, hle_adv_jump_stop_toast(stop_reason));
+            } else {
+                ++g_adv_jump_frames;
+                if ((g_adv_jump_frames % 16u) != 0u) {
+                    if (g_hle_cfg.gs) g_hle_cfg.gs->set_skip_draw(true);
+                    hle_fire_vblank_intc(ctx);
+                    ctx.set_s32(2, static_cast<int32_t>((g_hle_stats.vsync_count + g_adv_jump_frames) & 1u));
+                    return;
+                }
+                if (g_hle_cfg.gs) g_hle_cfg.gs->set_skip_draw(false);
+                g_hle_cfg.ui->show_toast("JUMPING TO NEXT EVENT...", 60);
+                extra = 0;
+            }
+        } else {
+            if (g_hle_cfg.gs && g_hle_cfg.gs->skip_draw()) {
+                g_hle_cfg.gs->set_skip_draw(false);
+            }
+            g_adv_jump_frames = 0;
+            g_adv_jump_stall_frames = 0;
+            g_adv_jump_last_sig = 0;
+        }
+
         if (g_hle_cfg.ui->config().fast_save_screen && hle_is_save_screen_active(ctx.mem)) {
             extra = 0;
         }
@@ -1376,8 +1599,10 @@ void hle_vsync(CpuContext& ctx) {
         }
         g_event_battle_seen_this_frame = false;
 
+        const bool has_adv_bg = hle_has_active_adv_bg(ctx.mem);
         const bool ev_battle =
-            g_event_battle_active && scene != SceneMode::Battle && scene != SceneMode::AdvModal;
+            g_event_battle_active && !has_adv_bg &&
+            scene != SceneMode::Battle && scene != SceneMode::AdvModal;
         g_hle_cfg.ui->set_scene_state(scene, backlog_open, ev_battle);
         g_hle_cfg.ui->tick_frame();
         sync_battle_widescreen_viewport(ctx.mem, scene == SceneMode::Battle || ev_battle);
@@ -1622,11 +1847,18 @@ void hle_notify_event_battle_map_drawn(EeMemory* mem) {
     g_event_battle_active = true;
     g_event_battle_miss_frames = 0;
 
-    // Immediately expand viewport & H3D cull constants on the very first event-battle frame
-    sync_battle_widescreen_viewport(mem, true);
-    if (g_hle_cfg.vif) g_hle_cfg.vif->set_widescreen_width(kBattleWideVirtW);
-    if (g_hle_cfg.gs)  g_hle_cfg.gs->set_widescreen_width(kBattleWideVirtW);
-    if (g_hle_cfg.ui && !g_hle_cfg.ui->display_config().event_battle_active) {
+    // Immediately expand viewport & H3D cull constants when the 2D battle map is visible.
+    // When a full-screen 640x480 ADV background / event CG still (kBgObjPtr) is drawn over
+    // the event battle, temporarily suspend 848px event-battle transform so the still renders
+    // with the user's ADV display mode (16:9 full-screen or centered 4:3) instead of being
+    // left-aligned at 4:3 with the 2D map exposed on the right.
+    const bool has_adv_bg = hle_has_active_adv_bg(mem);
+    const bool want_ev_wide = !has_adv_bg;
+    sync_battle_widescreen_viewport(mem, want_ev_wide);
+    const float target_w = want_ev_wide ? kBattleWideVirtW : 640.0f;
+    if (g_hle_cfg.vif) g_hle_cfg.vif->set_widescreen_width(target_w);
+    if (g_hle_cfg.gs)  g_hle_cfg.gs->set_widescreen_width(target_w);
+    if (g_hle_cfg.ui && g_hle_cfg.ui->display_config().event_battle_active != want_ev_wide) {
         g_frame_disp_synced = false;
         hle_sync_display_config_before_draw(mem);
     }
@@ -1740,8 +1972,10 @@ void hle_sync_display_config_before_draw(EeMemory* mem) {
     bool backlog_open = false;
     detect_game_scene(mem, scene, backlog_open);
 
+    const bool has_adv_bg = hle_has_active_adv_bg(mem);
     const bool ev_battle =
-        g_event_battle_active && scene != SceneMode::Battle && scene != SceneMode::AdvModal;
+        g_event_battle_active && !has_adv_bg &&
+        scene != SceneMode::Battle && scene != SceneMode::AdvModal;
     g_hle_cfg.ui->set_scene_state(scene, backlog_open, ev_battle);
     sync_battle_widescreen_viewport(mem, scene == SceneMode::Battle || ev_battle);
 
@@ -1802,13 +2036,40 @@ void hle_scePadRead(CpuContext& ctx) {
         SceneMode scene = SceneMode::Other;
         bool backlog_open = false;
         detect_game_scene(ctx.mem, scene, backlog_open);
+        const bool has_adv_bg = hle_has_active_adv_bg(ctx.mem);
         const bool ev_battle =
-            g_event_battle_active && scene != SceneMode::Battle && scene != SceneMode::AdvModal;
+            g_event_battle_active && !has_adv_bg &&
+            scene != SceneMode::Battle && scene != SceneMode::AdvModal;
         g_hle_cfg.ui->set_scene_state(scene, backlog_open, ev_battle);
 
         const uint16_t raw_buttons = ps.buttons;
         const bool was_overlay_open = g_hle_cfg.ui->is_any_overlay_open();
+        const bool was_jump_active = g_hle_cfg.ui->is_adv_jump_active();
         ps.buttons = g_hle_cfg.ui->process_pad_input(raw_buttons);
+
+        // Allow touch tap to cancel an active turbo jump when touch controls are enabled
+        const bool touch_active = (ts.count >= 1 && ts.points[0].active);
+        if (g_hle_cfg.ui->is_adv_jump_active() && g_hle_cfg.ui->config().touch_enabled &&
+            touch_active && !g_prev_jump_touch_active) {
+            stop_adv_jump_now(ctx.mem, "JUMP CANCELLED");
+            ps.buttons = 0;
+        }
+        g_prev_jump_touch_active = touch_active;
+
+        // If turbo jump is active, immediately verify stop conditions before feeding injected R1/CIRCLE
+        // so choices, setup menus, or battle start never receive leaked skip/confirm inputs.
+        if (g_hle_cfg.ui->is_adv_jump_active()) {
+            AdvJumpStopReason stop_reason = hle_check_adv_jump_stop_reason(ctx.mem);
+            if (stop_reason != AdvJumpStopReason::None) {
+                stop_adv_jump_now(ctx.mem, hle_adv_jump_stop_toast(stop_reason));
+                ps.buttons = 0;
+            }
+        } else if (was_jump_active) {
+            if (g_hle_cfg.gs) g_hle_cfg.gs->set_skip_draw(false);
+            g_adv_jump_frames = 0;
+            g_adv_jump_stall_frames = 0;
+            g_adv_jump_last_sig = 0;
+        }
 
         // Keep weapon development chart snapshot synchronized with live EE RAM while chart is open
         if (g_hle_cfg.ui->is_chart_open()) {
@@ -1838,8 +2099,10 @@ void hle_scePadRead(CpuContext& ctx) {
         } else if (confirm_res == ConfirmResult::Cancelled) {
             ps.buttons = 0;
             g_prev_adv_raw_buttons = raw_buttons;
-        } else if (was_overlay_open || g_hle_cfg.ui->is_any_overlay_open()) {
-            // Track raw buttons while overlay is open so releasing/closing doesn't false-trigger ADV shortcuts
+        } else if (was_overlay_open || g_hle_cfg.ui->is_any_overlay_open() ||
+                   was_jump_active || g_hle_cfg.ui->is_adv_jump_active()) {
+            // Track raw buttons while overlay or turbo jump is active so releasing/cancelling
+            // doesn't false-trigger ADV shortcuts (e.g., CROSS rewind or L1 backlog).
             g_prev_adv_raw_buttons = raw_buttons;
         } else {
             const uint16_t newly_pressed = static_cast<uint16_t>(raw_buttons & ~g_prev_adv_raw_buttons);
@@ -1949,7 +2212,8 @@ void hle_scePadRead(CpuContext& ctx) {
             }
         }
 
-        if (!g_hle_cfg.ui->is_any_overlay_open() && g_hle_cfg.touch) {
+        if (!g_hle_cfg.ui->is_any_overlay_open() && !g_hle_cfg.ui->is_adv_jump_active() &&
+            !was_jump_active && g_hle_cfg.touch) {
             const bool was_skip = g_hle_cfg.ui->is_adv_skip_active();
             g_hle_cfg.touch->set_skip_active(was_skip);
             TouchAction ta = g_hle_cfg.touch->update(
@@ -2014,6 +2278,9 @@ void hle_scePadRead(CpuContext& ctx) {
 // --- libmpeg / game_play_movie (0x001039f8) ---
 void hle_game_play_movie(CpuContext& ctx) {
     ++g_hle_stats.hle_call_count;
+    if (g_hle_cfg.ui && g_hle_cfg.ui->is_adv_jump_active()) {
+        stop_adv_jump_now(ctx.mem, hle_adv_jump_stop_toast(AdvJumpStopReason::Movie));
+    }
     int16_t movie_id = static_cast<int16_t>(ctx.u32(4) & 0xFFFFu);
     std::string movie_name;
     if (ctx.mem && movie_id >= 0 && movie_id < 16) {
@@ -2490,13 +2757,14 @@ void hle_init(const HleConfig& cfg) {
     register_hle_hook(0x0018a5c0u, hle_voice_msg_draw, "voice_msg_draw");
     register_hle_hook(0x0018a920u, hle_voice_msg_ctrl_init, "voice_msg_ctrl_init");
     register_hle_hook(0x0018af90u, hle_voice_msg_ctrl_draw, "voice_msg_ctrl_draw");
+    register_hle_hook(0x0019d238u, hle_event_wait_camera, "event_wait_camera");
     register_hle_hook(0x0019fb30u, hle_battle_set_gauge_pos, "battle_set_gauge_pos");
     register_hle_hook(0x0019fd90u, hle_battle_init_gauge_pos, "battle_init_gauge_pos");
     register_hle_hook(0x001a2210u, hle_battle_open_combat_create, "battle_open_combat_create");
     register_hle_hook(0x001c2038u, hle_battle_draw_map, "battle_draw_map");
     register_hle_hook(0x0020f0b4u, hle_ret0, "ADXT_Init");
     register_hle_hook(0x0020f580u, hle_adxt_create, "ADXT_Create");
-    register_hle_hook(0x0020f960u, hle_adxt_stop, "ADXT_Destroy");
+    register_hle_hook(0x0020f960u, hle_adxt_destroy, "ADXT_Destroy");
     register_hle_hook(0x0020fe98u, hle_adxt_stop, "ADXT_Stop");
     register_hle_hook(0x0020ff58u, hle_adxt_get_stat, "ADXT_GetStat");
     register_hle_hook(0x002106a0u, hle_adxt_set_out_pan, "ADXT_SetOutPan");

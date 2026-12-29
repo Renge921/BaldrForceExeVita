@@ -1698,7 +1698,7 @@ void GsState::flush_primitive() {
         return;
     }
 
-    if (!renderer_ || n_verts == 0) return;
+    if (!renderer_ || n_verts == 0 || skip_draw_) return;
 
     uint32_t fbp = static_cast<uint32_t>(frame_[ctxt] & 0x1FFu);
     uint32_t tbp = static_cast<uint32_t>(tex0_[ctxt] & 0x3FFFu);
@@ -2029,6 +2029,7 @@ bool GsState::submit_vu1_2d_strip(uint64_t gif_tag_lo, uint64_t gif_tag_hi,
                                   float off_x, float off_y,
                                   uint32_t n_verts, bool has_uv,
                                   const uint8_t* vu1_mem, uint32_t in_q) {
+    if (skip_draw_) return true;
     if (!renderer_ || !vu1_mem || n_verts < 2u || n_verts > 64u) return false;
     uint32_t flg  = static_cast<uint32_t>((gif_tag_lo >> 58) & 3u);
     uint32_t nreg = static_cast<uint32_t>((gif_tag_lo >> 60) & 0xFu);
@@ -2208,6 +2209,7 @@ bool GsState::submit_vu1_sprite(uint64_t gif_tag_lo, uint64_t gif_tag_hi,
                                 float off_x, float off_y,
                                 bool has_uv,
                                 const uint8_t* vu1_mem, uint32_t xtop) {
+    if (skip_draw_) return true;
     if (!renderer_ || !vu1_mem) return false;
     uint32_t nloop = static_cast<uint32_t>(gif_tag_lo & 0x7FFFull);
     uint32_t flg   = static_cast<uint32_t>((gif_tag_lo >> 58) & 3u);

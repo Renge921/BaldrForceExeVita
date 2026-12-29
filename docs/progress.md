@@ -613,3 +613,68 @@
       - `hle_is_save_screen_active()` の対象に、単独セーブ／MC 確認ダイアログ (`0x002e2950 != 0`) および起動直後のメモリーカードチェック・システムデータ読込区間（`*(0x00256180) == 0` かつ `0x005194C8` が `0..5` または `16..33`、企業ロゴ `6..15` は除外）を追加し、`FAST SAVE SCREEN` ON 時に 2 倍速（60Hz）化。
       - メモリーカード非同期通信完了待ちループ `func_00122550` を `hle_mc_wait_loop` でラップし、`fast_save_screen == true` の実行中は `hle_vsync()` の実 VSync 待ち＆スワップを省略（最大 120 回の上限ガード付き、VBlank INTC 発火と `CMemCardMgr::Update()` は正規通り実行）することで、セーブデータチェック・セーブ処理そのものをさらに高速化。
     - **検証結果**: `./scripts/translate.sh` → `./scripts/build-linux.sh && ./build/linux-x86_64/cpu_tests`（全 31 / 31 スイート PASS）→ Linux 実ゲーム 700 フレーム起動回帰 → `./scripts/build-vita.sh`（`build/vita/baldrforce-vita.vpk`, 4.7M）を確認。
+- **イベントバトル中の 1枚絵（イベント CG / 背景）表示時に左寄せ 4:3＋右側 2D マップ残存となる不具合の修正 (`runtime/include/hle.h`, `runtime/src/hle_ps2sdk.cpp`, `tests/cpu_tests.cpp`)**:
+  - **原因特定 (`SLPM_659.04`: `func_0016d41c` / `func_0013b220` / `func_0014dba8` / `func_0014de00`)**:
+    - イベントバトルを終了せずにスクリプトが 1枚絵（`func_0013b220` → `kBgObjPtr` @ `0x002e2900`, `Draw` = `func_0014de00`）を表示するシーンでは、メイン描画パス `func_0016d41c` の先頭でバトル描画フラグ (`func_001d12e0(1)`) が毎フレーム有効化されるため、裏で 2D マップ描画 (`func_001c2038` = `hle_battle_draw_map`) が止まらず描画され続けていた。
+    - その結果、`hle_notify_event_battle_map_drawn()` が毎フレーム呼ばれて `DisplayConfig::event_battle_active = true`・`battle_virt_w = 848.0f` が維持され、`compute_screen_transform()` が `use_battle_wide`（`848×448 → 960×544`, `sx = 960/848 ≈ 1.132, ox = 0`）を 1枚絵（`640×448`）にも適用してしまい、1枚絵が左寄せ 4:3 (`0..724.5px`) に表示され、右側 (`724.5..960px`) に裏の 2D マップが残ったままになっていた。
+  - **修正内容**:
+    - **`hle_has_active_adv_bg()` の導入 (`runtime/include/hle.h`, `runtime/src/hle_ps2sdk.cpp`)**: `*(0x002e2900)` (`kBgObjPtr`) が有効なオブジェクトを指し、かつメインテクスチャ `*(bg_obj + 4)` がロード済み（`bg_id < 0` の空プレースホルダを除外）であるとき `true` を返す判定を追加。
+    - **イベントバトル中の 1枚絵表示時の座標系切替 (`runtime/src/hle_ps2sdk.cpp`)**: 巻き戻し無効化用の `g_event_battle_active` は維持したまま、表示用の `ev_battle` 判定（`hle_notify_event_battle_map_drawn` / `hle_sync_display_config_before_draw` / `hle_vsync` / `hle_scePadRead`）を `g_event_battle_active && !hle_has_active_adv_bg(mem) && scene != Battle && scene != AdvModal` へ統一。1枚絵表示中は H3D カリング定数・VIF/GS シザーを `640.0f` へ戻して通常 ADV 表示モード（16:9 オプション時は全画面 `960×672`・4:3 オプション時は中央 4:3＋壁紙）で描画し、1枚絵消去 (`kBgObjPtr = 0`) 後は次フレームから即座に `848px` 真のワイドスクリーン 2D マップへ復帰するよう修正。
+    - **`detect_game_scene()` の過渡ステート対応**: イベントバトル進行中 (`g_event_battle_active == true`) に `main_st == 0` の過渡ステート (`sub_st = 0, 1, 3, 10, 11, 12, 13, 14, 25, 40`) で 1枚絵が表示された際も確実に `SceneMode::AdvNormal` を維持するよう修正。
+  - **検証結果**:
+    - `tests/cpu_tests.cpp` に `event_battle_cg_overlay_16_9` を追加し、`./scripts/build-linux.sh` にて全 **32 / 32 スイート PASS** (`0.59 sec`) を確認。
+    - `./scripts/build-vita.sh` にて `build/vita/baldrforce-vita.vpk` の再ビルド成功を確認。
+- **ADV 次の選択肢／セットアップメニューまでの高速ジャンプ機能（未読停止付き）の実装 (`runtime/include/app_config.h`, `runtime/src/app_config.cpp`, `runtime/include/gs_state.h`, `runtime/gs/gs_state.cpp`, `runtime/include/hle.h`, `runtime/src/hle_ps2sdk.cpp`, `tests/cpu_tests.cpp`)**:
+  - **実装内容**:
+    - **トリガー＆キャンセル制御 (`AppUiController`)**: 通常 ADV 表示中（`SceneMode::AdvNormal && !backlog_open`）に **`R + 方向キー右`** (`PS2_BTN_R1 | PS2_BTN_RIGHT`) でターボジャンプを開始（初回 3 フレームは現在表示行を送るため `R1 | CIRCLE`、以降は `R1` を注入）。実行中は `○` / `×` / 再度 `R + 方向キー右` / 画面タップ（タッチ有効時） / `L + R + SELECT` で途中キャンセルでき、キャンセル時のボタンは離すまで抑止してテキスト送りや巻き戻し誤爆を防止。
+    - **未読テキスト強制停止 (`hle_adv_push_backlog`)**: ターボジャンプ中はゲーム内コンフィグの「すべてスキップ (`kSysSkipAllConfig == 0`)」設定に関わらず、`AdvReadTextManager::on_dialogue_shown()` で未読判定 (`!eval.effective_read`) となった瞬間に即座にジャンプを停止し、当フレームのスキップフラグ（`0x002e2bc1` / `kSkipHoldFlag` / `kSkipToggleFlag`）を全クリア（`CROSS-ROUTE SKIP` が ON なら別ルート既読は通過）。既読行通過時は巻き戻し履歴とのインデックスズレ防止のため `g_adv_rewind.clear()` を実行し、停止した未読行から通常記録を再開。
+    - **停止条件判定 (`hle_check_adv_jump_stop_reason`)**: 選択肢（`sel_ptr != 0` / `sub_st == 9`）、セットアップ／装備・ブリーフィング／武器入手系メニュー（`mod_ptr != 0`, `sub_st == 27..33, 20..22, 24, 41..43`）、単独セーブ画面（`sub_st == 38`）、通常バトル突入（`OPEN COMBAT`: `0x00299c44 != 0`）、ムービー再生（`sub_st == 17` / `hle_game_play_movie`）、タイトル・エンディング・ADV 離脱、および 360 フレーム停滞ガードで自動停止。ADV 内のイベントバトル（ダイブ演出 `main_st == 11..15`, `sub_st == 39` 等、`in_battle == 0`）では停止せず既読会話をスキップ継続。
+    - **ターボ高速化 (`hle_vsync`, `GsState::set_skip_draw`, `hle_adxt_start_mem`, `hle_cstream_play_se`)**: ジャンプ中は 15/16 フレームで実 VSync 待ち・画面スワップと GPU 三角形描画・テクスチャアップロードを抑止（VRAM 転送・CLUT 更新は維持して停止直後の描画整合性を完全保証）し、16 フレームごとにトースト表示付きで画面更新。あわせてジャンプ中のキャラボイス・SE 再生を抑止。
+  - **検証結果**:
+    - `tests/cpu_tests.cpp` に `adv_turbo_jump`（`R + 方向キー右` 開始・`○`/`×`/再入力キャンセル・誤爆抑止、イベントバトル継続・選択肢／セットアップ／セーブ／ムービー／`OPEN COMBAT` 停止判定、`Skip-All` 設定下での未読テキスト強制停止、15/16 フレーム高速 VSync・`skip_draw` 制御）を追加し、`./scripts/build-linux.sh && ./build/linux-x86_64/cpu_tests` にて全 **33 / 33 スイート PASS** (`0.60 sec`) を確認。
+    - Linux 実ゲーム回帰実行および `./scripts/build-vita.sh` による `build/vita/baldrforce-vita.vpk` のビルド成功を確認。`docs/manual.md` を更新。
+- **イベントバトル・通常バトル背景スクロール時の画面端ブロック乱れ対策 (`runtime/src/hle_battle_wide.cpp`, `runtime/renderer/battle_bg_interp.h`, `tests/cpu_tests.cpp`)**:
+  - **原因特定**:
+    1. バトルマップ描画 (`hle_battle_draw_map` @ `0x001c2038`) は床タイル（パス 1: `is_battle_bg` タグ付き）とマップ配置オブジェクト（パス 2: 壁・建物・柱・床構造物, `L_001c2610`〜`L_001c28a8` → `func_0011d1c0`）の 2 層で構成されるが、パス 2 のクリップ矩形 (`sp+16..22`) が画面境界 `[r17 .. r17+848+16] x [r21 .. r21+480+16]` に密着していたため、スクロール時に画面端へ掛かった構造物ブロックの UV とサイズが毎フレーム変化し、`GxmRenderer::build_interpolated_verts()` の 60fps 個別クアッド補間から外れて画面端でブロックがズレる／チラつく症状の原因となっていた。
+    2. `compute_battle_bg_scroll_delta()` (`runtime/renderer/battle_bg_interp.h`) において、同一テクスチャ・同一 UV の繰り返し小タイル（16px/32px 等）が探索半径 `kMaxDelta = 64.0f` 内に複数存在する場合、スクロール量がタイル幅の半分を超えると隣接する別タイルへ誤マッチして誤った移動量に投票するリスクがあった。
+  - **実装内容**:
+    - **マップ構造物クリップ矩形の ±128px 拡張 (`runtime/src/hle_battle_wide.cpp`)**: 描画原点アンカー (`r17`/`r21`) は維持したまま、パス 2 の `func_001c1c18` へ渡すクリップ矩形 (`sp+16..22`) のみ上下左右 ±128px 拡張（`int16_t` 範囲 `[-32768..32767]` に安全クランプ）。画面端を通過する構造物ブロックの UV・サイズ変化を解消し 60fps 補間に追従させつつ、画面外の余分なチャンクは `func_0010e8d4` の H3D カリングで自動除外される構成とした。
+    - **繰り返しタイル誤投票の排除 (`runtime/renderer/battle_bg_interp.h`)**: `compute_battle_bg_scroll_delta()` で `kMaxDelta` 内に一意マッチ (`match_count == 1`) するタイルを優先集計し、複数候補が競合する繰り返し小タイルによる誤投票を除外（一意マッチが 2 票未満の完全繰り返しマップ時のみ全候補へフォールバック）。
+  - **検証結果**:
+    - `tests/cpu_tests.cpp` の `adv_face_dst_alpha_and_battle_bg_tag` に、繰り返し 32×32 小タイル 12 枚＋ユニーク 145×145 タイル 3 枚の混在マップで `+20px` スクロール時に誤投票 (`-12px`) を排し厳密な `+20.0px` を検出するテストを追加。
+    - `./scripts/build-linux.sh && ./build/linux-x86_64/cpu_tests` にて全 **33 / 33 スイート PASS** (`0.53 sec`)、`./scripts/build-vita.sh` にて `build/vita/baldrforce-vita.vpk` (4.7M) の再ビルド成功を確認。
+- **イベントバトル（リャンルート10章「代償」`RYAN11.BIN` 等）でのワイドスクリーン時カメラ待機ソフトロック修正**:
+  - **原因**:
+    - バトル／イベントバトルのワイドスクリーン表示では `sync_battle_widescreen_viewport()` が `vp+16/32/48 = 848`、`vp+24/40 = 424`（画面半幅、元の 4:3 は `320`）へ拡張している。
+    - カメラ更新関数 `func_001c1830` は毎フレーム、カメラ中心 `*(vp+168)`, `*(vp+172)` をマップ境界 `[bounds[0] + half_w, bounds[2] - half_w]` へクランプするため、ワイドスクリーン時は左右端のカメラ中心移動範囲が 4:3 時より片側 `104px` 内側へ狭まる（`RYAN11.BIN` のマップ右端 `bounds[2] = 2928` では 4:3 時の最大 `2608` に対しワイド時は `2504` でクランプ）。
+    - 一方、イベントバトルのカメラ移動完了待ち `CMD_198` (`func_0019d238`) は `func_001c15c8` が返すクランプ前の目標座標 `(target_x, target_y)` とクランプ後の現在カメラ中心 `*(vp+168)` の完全一致を待つため、マップ左右端から `320..424px` の帯域にある目標座標を指定された場面で永遠に一致せずソフトロックしていた。
+  - **修正内容**:
+    - [runtime/src/hle_battle_wide.cpp](file:///c:/work/Antigravity/Vita/BALDR-FORCE-EXE-Vita/runtime/src/hle_battle_wide.cpp) / [runtime/include/hle.h](file:///c:/work/Antigravity/Vita/BALDR-FORCE-EXE-Vita/runtime/include/hle.h) に `clamp_battle_camera_target()` と `hle_event_wait_camera()` を追加し、[runtime/src/hle_ps2sdk.cpp](file:///c:/work/Antigravity/Vita/BALDR-FORCE-EXE-Vita/runtime/src/hle_ps2sdk.cpp) で `0x0019d238` (`CMD_198`) に登録。
+    - `func_001c1830` と完全に同一のクランプ式（通常時およびズーム時 `vp+244/248 != 256`、さらに狭いマップ `min_x > max_x` を含む）で `(target_x, target_y)` をクランプした上で現在カメラ中心と比較するよう統一。
+  - **検証結果**:
+    - 実機提供セーブデータ (`ryan10.bin` → `DIVE` → `RYAN11.BIN`) による Linux ホスト再現検証にて、停止していたフレーム (`f=2360`, `wtype=4`, `cam=(2080,1010)`, `cxy=(2504,1250)`) を停止せず通過し、後続のカメラ移動・会話・通常バトル (`sub=16`) 突入まで正常進行することを確認。
+    - [tests/cpu_tests.cpp](file:///c:/work/Antigravity/Vita/BALDR-FORCE-EXE-Vita/tests/cpu_tests.cpp) に `event_battle_camera_clamp_widescreen` テストを追加し、`./scripts/build-linux.sh && ./build/linux-x86_64/cpu_tests` で全 **34 / 34 スイート PASS**、`./scripts/build-vita.sh` で `build/vita/baldrforce-vita.vpk` 再ビルド成功を確認。
+- **プレイ中クラッシュ (`std::bad_alloc` / `psp2core-1798469836-0x0018e43093-eboot.bin.psp2dmp.tmp`) 原因特定 ＆ 修正**:
+  - **原因特定**:
+    - `boot_err.log` の `terminate called after throwing an instance of 'std::bad_alloc'` およびコアダンプ（先頭 64 KiB の gzip ストリームから展開した `PT_NOTE` 全 17 セクション・全 6 スレッドのレジスタ情報）を解析し、メインスレッド (`BFEV00001`, Core 0) が未捕捉の `std::bad_alloc` により `_kill_r` (`0x810977d2`, `SIGABRT`, `r7 = std::bad_alloc::~bad_alloc()`) で終了していたことを特定。
+    - メインスレッド上の全ヒープ確保経路を精査した結果、以下の 2 つのメモリリーク／巨大連続確保を特定：
+      1. **`ADXT_Destroy` (`0x0020f960`) のメモリリーク ＆ BGM 切替時 2 倍ピーク確保 (`runtime/src/hle_ps2sdk.cpp`, `runtime/audio/audio_mixer.cpp`)**: `ADXT_Destroy` が `hle_adxt_stop` にフックされており、`AudioMixer::adxt_stop()` は `active = false` にするだけで `adx_streams_` のエントリも `data` / `decoded_pcm` も解放していなかった。一方 `ADXT_Create` は毎回新ハンドル (`g_next_adxt_handle += 0x10`) を払い出すため、ムービー遷移・タイトル戻り等 (`func_00111838` → `func_00111898` / `func_00111c44`) のたびに `BGM.AFS` の全曲データ（最大 `10.29 MiB`/曲）や VSE・VOICE PCM が 96 MiB newlib ヒープへ蓄積リークしていた。さらに BGM 切替時は旧曲保持のまま新曲を連続確保するため最大 `20.58 MiB` の一時ピークが発生していた。
+      2. **ファイル I/O HLE の巨大一時 `std::vector` 確保 (`runtime/src/hle_ps2sdk.cpp`, `runtime/src/hle_mc.cpp`) ＆ AHX 事前予約上限過大 (`runtime/audio/ahx_decoder.cpp`)**: `hle_adxf_read_nw` / `hle_sceRead` / `hle_sceMcRead` / `hle_sceMcWrite` が読込・書込サイズ全体の `std::vector<uint8_t> tmp` を一括確保しており、大型アーカイブ読込のたびにヒープを断片化・圧迫していた。また `decode_ahx()` の事前予約上限が `48,000,000` サンプル（最大 192 MiB）と過大だった。
+  - **修正内容**:
+    - [runtime/include/audio_mixer.h](file:///c:/work/Antigravity/Vita/BALDR-FORCE-EXE-Vita/runtime/include/audio_mixer.h) / [runtime/audio/audio_mixer.cpp](file:///c:/work/Antigravity/Vita/BALDR-FORCE-EXE-Vita/runtime/audio/audio_mixer.cpp) / [runtime/src/hle_ps2sdk.cpp](file:///c:/work/Antigravity/Vita/BALDR-FORCE-EXE-Vita/runtime/src/hle_ps2sdk.cpp): `AudioMixer::adxt_destroy()` および `hle_adxt_destroy` を追加して `0x0020f960` (`ADXT_Destroy`) で `adx_streams_.erase(handle)` を実行。`adxt_stop()` でも `release_buffers()` (`swap`) により即座にヒープ返却（`ADXT_GetStat == 5` は維持）。さらに `adxt_start_afs` / `adxt_start_file` / `adxt_start_mem` で新規確保前に旧バッファを解放し、AHX ボイス (`encoding == 0x10`) はコピーなしで直接デコードするよう改善。
+    - [runtime/audio/ahx_decoder.cpp](file:///c:/work/Antigravity/Vita/BALDR-FORCE-EXE-Vita/runtime/audio/ahx_decoder.cpp): `total_samples` 事前予約上限を `2,400,000` サンプル（24 kHz 100 秒相当）へ引き締め。
+    - [runtime/src/hle_ps2sdk.cpp](file:///c:/work/Antigravity/Vita/BALDR-FORCE-EXE-Vita/runtime/src/hle_ps2sdk.cpp) / [runtime/src/hle_mc.cpp](file:///c:/work/Antigravity/Vita/BALDR-FORCE-EXE-Vita/runtime/src/hle_mc.cpp): `hle_adxf_read_nw` / `hle_sceRead` / `hle_sceMcRead` / `hle_sceMcWrite` を 16 KiB 固定チャンクバッファのループ転送（ヒープ確保ゼロ・PS2 RAM 上限クランプ付き）へ置換。
+  - **検証結果**:
+    - [tests/cpu_tests.cpp](file:///c:/work/Antigravity/Vita/BALDR-FORCE-EXE-Vita/tests/cpu_tests.cpp) に `audio_adxt_stop_and_destroy_frees_memory` を追加し、`./scripts/build-linux.sh && ./build/linux-x86_64/cpu_tests` で全 **35 / 35 スイート PASS** (`0.59 sec`)、Linux 実ゲーム 700 フレーム起動回帰、および `./scripts/build-vita.sh` での `build/vita/baldrforce-vita.vpk` 再ビルド成功を確認。
+- **兵装開発チャートの開発条件表記・残回数計算の正確化（開発 EXP と減衰ルールの反映）**:
+  - **ゲーム内部ロジックの再解析 (`SLPM_659.04`: `func_001baa38`, `func_001d7054`, `func_0017f190`, `func_0017f4a8`)**:
+    - 兵装状態配列 `0x0025A194 + id * 72` のオフセット `+4` (`+272`) が **累計使用回数**（セーブデータにも保存）、オフセット `+8` (`+276`) が **開発 EXP**（`func_001d7054` が `req_base + 25`＝`25/50/75/100/125/175` と比較する値）であることを特定。
+    - 武器発動処理 `func_001baa38` (`funcs_015.cpp:9767-9788`) にて、1 回使用するごとに `dev_exp += max(1, 10 - use_count)`（1 回目 `+10`、2 回目 `+9`、…、9 回目 `+2`、10 回目以降 `+1`）および `use_count += 1` が実行されることを確認（なお 1 戦闘ごとにリセットされる減衰は武器レベル用 EXP 側の `player->sub + 212` であり、開発 EXP の減衰カウンタ `slot + 4` は戦闘をまたいで維持される）。
+    - 旧実装では `slot + 8`（開発 EXP）をそのまま「使用回数（`～回`）」として表示していたため、例えば必要 EXP 50（実際は 8 回使用で到達）が「あと 50 回」と誤表示されていた。
+  - **修正内容**:
+    - [runtime/include/weapon_chart.h](file:///c:/work/Antigravity/Vita/BALDR-FORCE-EXE-Vita/runtime/include/weapon_chart.h) / [runtime/src/weapon_chart.cpp](file:///c:/work/Antigravity/Vita/BALDR-FORCE-EXE-Vita/runtime/src/weapon_chart.cpp): `WeaponPrereq::req_exp`・`WeaponRuntimeStatus::use_count` (`slot + 4`)・`dev_exp` (`slot + 8`) を分離して読み取り、`remaining_exp()` および `func_001baa38` の減衰式に基づく厳密な残り必要使用回数計算 `remaining_uses_for_exp()` / `remaining_uses()` を実装。
+    - [runtime/renderer/overlay_ui.cpp](file:///c:/work/Antigravity/Vita/BALDR-FORCE-EXE-Vita/runtime/renderer/overlay_ui.cpp): 各ノードに `Lv%d  EXP:%d` / `あと%dEXP(%d回)` / `あと%dEXP 他%d` を表示し、下部詳細パネルに `開発EXP:%d  使用:%d回`、開発元ごとの `%d/%d 残%dEXP(%d回)`、開発先ごとの `残%d(%d回)` を表示するよう改修。
+    - [docs/manual.md](file:///c:/work/Antigravity/Vita/BALDR-FORCE-EXE-Vita/docs/manual.md): 5-3 兵装開発チャートの説明を開発 EXP と減衰計算に基づく表記へ更新。
+  - **検証結果**:
+    - [tests/cpu_tests.cpp](file:///c:/work/Antigravity/Vita/BALDR-FORCE-EXE-Vita/tests/cpu_tests.cpp) の `weapon_dev_chart_and_gotf_font` に `remaining_uses_for_exp` の減衰境界テスト（25→3回, 50→8回, 75→30回, 100→55回, 175→130回 等）を追加し、`./scripts/build-linux.sh && ./build/linux-x86_64/cpu_tests` で全 **35 / 35 スイート PASS**、`logs/weapon_chart_preview.png` にて描画崩れがないことを視覚確認。
+    - `./scripts/build-vita.sh` にて `build/vita/baldrforce-vita.vpk` の再ビルド成功を確認。

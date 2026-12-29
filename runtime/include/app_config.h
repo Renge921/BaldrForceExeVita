@@ -123,6 +123,10 @@ public:
     void set_adv_skip_active(bool active);
     void cancel_adv_skip() { adv_skip_active_ = false; }
 
+    bool is_adv_jump_active() const { return adv_jump_active_; }
+    void start_adv_jump();
+    void cancel_adv_jump(const std::string& toast_msg = {});
+
 private:
     std::string   config_path_;
     AppConfig     cfg_{};
@@ -136,7 +140,12 @@ private:
     bool          skip_combo_latch_   = false;
     bool          skip_combo_toggled_ = false;
     bool          skip_combo_suppress_r1_ = false;
+    bool          adv_jump_active_        = false;
+    bool          jump_combo_latch_       = false;
+    bool          jump_combo_suppress_r1_ = false;
+    int           jump_init_circle_frames_ = 0;
     bool          suppress_circle_until_release_ = false;
+    bool          suppress_cross_until_release_  = false;
     SceneMode     prev_scene_        = SceneMode::Other;
     ConfirmResult confirm_result_    = ConfirmResult::None;
     int           confirmed_backlog_idx_ = -1;

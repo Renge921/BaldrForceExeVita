@@ -178,6 +178,10 @@ void AppUiController::set_scene_state(SceneMode mode, bool backlog_open, bool ev
     if (mode != SceneMode::AdvNormal || backlog_open) {
         adv_skip_active_ = false;
     }
+    if (mode == SceneMode::Battle) {
+        adv_jump_active_ = false;
+        jump_init_circle_frames_ = 0;
+    }
 }
 
 void AppUiController::toggle_adv_display_mode() {
@@ -254,6 +258,21 @@ void AppUiController::set_adv_skip_active(bool active) {
     }
 }
 
+void AppUiController::start_adv_jump() {
+    adv_jump_active_ = true;
+    adv_skip_active_ = false;
+    jump_init_circle_frames_ = 3;
+    show_toast("JUMPING TO NEXT EVENT...", 120);
+}
+
+void AppUiController::cancel_adv_jump(const std::string& toast_msg) {
+    adv_jump_active_ = false;
+    jump_init_circle_frames_ = 0;
+    if (!toast_msg.empty()) {
+        show_toast(toast_msg, 75);
+    }
+}
+
 void AppUiController::tick_frame() {
     if (disp_.overlay.toast_frames > 0) {
         --disp_.overlay.toast_frames;
@@ -270,6 +289,7 @@ uint16_t AppUiController::process_pad_input(uint16_t raw_buttons) {
     // 1. L1 + R1 + SELECT opens/closes the lightweight overlay settings menu
     constexpr uint16_t kMenuCombo = PS2_BTN_L1 | PS2_BTN_R1 | PS2_BTN_SELECT;
     constexpr uint16_t kSkipCombo = PS2_BTN_R1 | PS2_BTN_SELECT;
+    constexpr uint16_t kJumpCombo = PS2_BTN_R1 | PS2_BTN_RIGHT;
     if ((raw_buttons & kMenuCombo) == kMenuCombo) {
         if (!combo_latch_) {
             combo_latch_ = true;
@@ -280,8 +300,13 @@ uint16_t AppUiController::process_pad_input(uint16_t raw_buttons) {
                 disp_.overlay.toast_text.clear();
                 disp_.overlay.toast_frames = 0;
             }
+            if (adv_jump_active_) {
+                cancel_adv_jump();
+            }
             skip_combo_latch_ = true;
             skip_combo_suppress_r1_ = true;
+            jump_combo_latch_ = true;
+            jump_combo_suppress_r1_ = true;
             if (disp_.overlay.chart_open) {
                 close_weapon_chart();
                 disp_.overlay.open = false;
@@ -304,11 +329,18 @@ uint16_t AppUiController::process_pad_input(uint16_t raw_buttons) {
         skip_combo_latch_ = false;
         skip_combo_toggled_ = false;
     }
+    if ((raw_buttons & kJumpCombo) != kJumpCombo) {
+        jump_combo_latch_ = false;
+    }
     if (!(raw_buttons & PS2_BTN_R1)) {
         skip_combo_suppress_r1_ = false;
+        jump_combo_suppress_r1_ = false;
     }
     if (!(raw_buttons & PS2_BTN_CIRCLE)) {
         suppress_circle_until_release_ = false;
+    }
+    if (!(raw_buttons & PS2_BTN_CROSS)) {
+        suppress_cross_until_release_ = false;
     }
 
     // 1b. While weapon development chart is open, consume all controller input for tree navigation
@@ -450,8 +482,21 @@ uint16_t AppUiController::process_pad_input(uint16_t raw_buttons) {
         adv_skip_active_ = false;
     }
 
-    // 3. R1 + SELECT in normal ADV toggles Skip Mode (holds R1, same behavior as left swipe)
-    if (in_adv_normal && (raw_buttons & kSkipCombo) == kSkipCombo) {
+    // 3. R1 + RIGHT in normal ADV starts/cancels Turbo Jump to next choice/setup/battle/unread text
+    if ((in_adv_normal || adv_jump_active_) && (raw_buttons & kJumpCombo) == kJumpCombo) {
+        if (!jump_combo_latch_) {
+            jump_combo_latch_ = true;
+            jump_combo_suppress_r1_ = true;
+            if (adv_jump_active_) {
+                cancel_adv_jump("JUMP CANCELLED");
+            } else if (in_adv_normal) {
+                start_adv_jump();
+            }
+        }
+    }
+
+    // 3b. R1 + SELECT in normal ADV toggles Skip Mode (holds R1, same behavior as left swipe)
+    if (in_adv_normal && !adv_jump_active_ && (raw_buttons & kSkipCombo) == kSkipCombo) {
         if (!skip_combo_latch_) {
             skip_combo_latch_ = true;
             skip_combo_toggled_ = true;
@@ -467,7 +512,7 @@ uint16_t AppUiController::process_pad_input(uint16_t raw_buttons) {
     bool in_adv_any = (disp_.scene_mode == SceneMode::AdvNormal ||
                        disp_.scene_mode == SceneMode::AdvHideWindow ||
                        disp_.scene_mode == SceneMode::AdvModal);
-    if (in_adv_any && (raw_buttons & PS2_BTN_SELECT) && !(raw_buttons & PS2_BTN_R1)) {
+    if (in_adv_any && !adv_jump_active_ && (raw_buttons & PS2_BTN_SELECT) && !(raw_buttons & PS2_BTN_R1)) {
         if (!select_hold_fired_) {
             ++select_hold_frames_;
             if (select_hold_frames_ >= 30) {
@@ -484,11 +529,27 @@ uint16_t AppUiController::process_pad_input(uint16_t raw_buttons) {
 
     uint16_t out = raw_buttons;
 
-    // Suppress raw R1/SELECT during R1+SELECT combo (and R1 until released after toggling)
+    // Suppress raw R1/SELECT during R1+SELECT combo, and R1/RIGHT during R1+RIGHT jump combo
     if (skip_combo_latch_) {
         out &= static_cast<uint16_t>(~(PS2_BTN_R1 | PS2_BTN_SELECT));
     } else if (skip_combo_suppress_r1_) {
         out &= static_cast<uint16_t>(~PS2_BTN_R1);
+    }
+    if (jump_combo_latch_) {
+        out &= static_cast<uint16_t>(~(PS2_BTN_R1 | PS2_BTN_RIGHT));
+    } else if (jump_combo_suppress_r1_) {
+        out &= static_cast<uint16_t>(~PS2_BTN_R1);
+    }
+
+    // Cancel active turbo jump on CIRCLE or CROSS (and suppress those buttons until release)
+    if (adv_jump_active_) {
+        if (newly_pressed & PS2_BTN_CIRCLE) {
+            cancel_adv_jump("JUMP CANCELLED");
+            suppress_circle_until_release_ = true;
+        } else if (newly_pressed & PS2_BTN_CROSS) {
+            cancel_adv_jump("JUMP CANCELLED");
+            suppress_cross_until_release_ = true;
+        }
     }
 
     // Cancel active skip mode on CIRCLE (tap-equivalent: consumes CIRCLE) or TRIANGLE (auto toggle)
@@ -505,6 +566,20 @@ uint16_t AppUiController::process_pad_input(uint16_t raw_buttons) {
 
     if (suppress_circle_until_release_) {
         out &= static_cast<uint16_t>(~PS2_BTN_CIRCLE);
+    }
+    if (suppress_cross_until_release_) {
+        out &= static_cast<uint16_t>(~PS2_BTN_CROSS);
+    }
+
+    if (adv_jump_active_) {
+        // While jumping, drive the game solely via R1 skip (plus initial CIRCLE pulse to advance
+        // past the currently displayed line even if it was unread).
+        out = PS2_BTN_R1;
+        if (jump_init_circle_frames_ > 0) {
+            out |= PS2_BTN_CIRCLE;
+            --jump_init_circle_frames_;
+        }
+        return out;
     }
 
     if (adv_skip_active_ && in_adv_normal) {

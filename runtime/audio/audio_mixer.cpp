@@ -49,6 +49,35 @@ void sdl_audio_callback(void* userdata, Uint8* stream, int len) {
 // CRI ADX (v3/v4) Software Decoder
 // ============================================================================
 
+void AdxStream::release_buffers() {
+    std::vector<uint8_t>().swap(data);
+    std::vector<int16_t>().swap(decoded_pcm);
+    pcm_pos = 0;
+    cur_block = 0;
+    cur_sample_in_block = 32;
+    samples_decoded = 0;
+}
+
+bool AdxStream::init_from_pcm(std::vector<int16_t>&& pcm, int sr, int ch) {
+    if (pcm.empty() || sr <= 0 || ch < 1 || ch > 2) return false;
+    is_pcm = true;
+    channels = ch;
+    sample_rate = sr;
+    total_samples = static_cast<uint32_t>(pcm.size() / static_cast<size_t>(ch));
+    loop_enabled = false;
+    loop_start = 0;
+    loop_end = total_samples;
+    decoded_pcm = std::move(pcm);
+    std::vector<uint8_t>().swap(data);
+    pcm_pos = 0;
+    samples_decoded = 0;
+    resample_pos = 0.0;
+    prev_l = prev_r = curr_l = curr_r = 0;
+    paused = false;
+    active = true;
+    return true;
+}
+
 bool AdxStream::init_from_memory(std::vector<uint8_t>&& raw) {
     if (raw.size() < 32 || rd_be16(raw.data()) != 0x8000u) {
         return false;
@@ -73,29 +102,14 @@ bool AdxStream::init_from_memory(std::vector<uint8_t>&& raw) {
         if (!AudioMixer::decode_ahx(raw.data(), raw.size(), pcm, sr, ch) || pcm.empty()) {
             return false;
         }
-        is_pcm = true;
-        channels = ch;
-        sample_rate = sr;
-        this->total_samples = static_cast<uint32_t>(pcm.size() / static_cast<size_t>(std::max(1, ch)));
-        loop_enabled = false;
-        loop_start = 0;
-        loop_end = this->total_samples;
-        decoded_pcm = std::move(pcm);
-        data.clear();
-        pcm_pos = 0;
-        samples_decoded = 0;
-        resample_pos = 0.0;
-        prev_l = prev_r = curr_l = curr_r = 0;
-        paused = false;
-        active = true;
-        return true;
+        return init_from_pcm(std::move(pcm), sr, ch);
     }
 
     if (encoding != 3 || block_size != 18 || bitdepth != 4 || (channels != 1 && channels != 2) || sample_rate <= 0) {
         return false;
     }
     is_pcm = false;
-    decoded_pcm.clear();
+    std::vector<int16_t>().swap(decoded_pcm);
     pcm_pos = 0;
 
     // Compute 2nd-order IIR filter coefficients from highpass cutoff frequency
@@ -518,9 +532,17 @@ bool AudioMixer::adxt_start_afs(uint32_t handle, int ptid, int fid) {
         base_off = it->second.base_offset;
         off      = it->second.entries[static_cast<size_t>(fid)].first;
         sz       = it->second.entries[static_cast<size_t>(fid)].second;
+        // Release previous track buffers on this handle BEFORE allocating the new track
+        // to halve peak heap usage (up to ~10.3 MiB per BGM) and avoid OOM fragmentation.
+        auto old = adx_streams_.find(handle);
+        if (old != adx_streams_.end()) {
+            old->second.active = false;
+            old->second.release_buffers();
+        }
     }
 
-    if (sz == 0) return false;
+    constexpr uint32_t kMaxAdxBytes = 32u * 1024u * 1024u;
+    if (sz == 0 || sz > kMaxAdxBytes) return false;
     std::vector<uint8_t> raw(sz);
     size_t got = 0;
     if (!HostFile64::read_file_at(path, base_off + off, raw.data(), sz, &got) || got == 0) {
@@ -552,7 +574,18 @@ bool AudioMixer::adxt_start_file(uint32_t handle, const std::string& path,
     uint64_t fsz = f.file_size();
     if (base_offset >= fsz) return false;
     uint64_t sz = (max_size > 0) ? std::min<uint64_t>(max_size, fsz - base_offset) : (fsz - base_offset);
-    if (sz == 0) return false;
+    constexpr uint64_t kMaxAdxBytes = 32ull * 1024ull * 1024ull;
+    if (sz == 0 || sz > kMaxAdxBytes) return false;
+
+    {
+        std::lock_guard<std::mutex> lock(mtx_);
+        auto old = adx_streams_.find(handle);
+        if (old != adx_streams_.end()) {
+            old->second.active = false;
+            old->second.release_buffers();
+        }
+    }
+
     std::vector<uint8_t> raw(static_cast<size_t>(sz));
     size_t got = f.read_at(base_offset, raw.data(), raw.size());
     if (got == 0) return false;
@@ -562,6 +595,11 @@ bool AudioMixer::adxt_start_file(uint32_t handle, const std::string& path,
     if (!s.init_from_memory(std::move(raw))) return false;
 
     std::lock_guard<std::mutex> lock(mtx_);
+    auto old = adx_streams_.find(handle);
+    if (old != adx_streams_.end()) {
+        s.volume = old->second.volume;
+        s.pan    = old->second.pan;
+    }
     adx_streams_[handle] = std::move(s);
     ++stats_.adx_starts;
     return true;
@@ -574,18 +612,35 @@ bool AudioMixer::adxt_start_mem(uint32_t handle, const uint8_t* adx_data, size_t
     uint8_t  channels = adx_data[7];
     uint32_t total_samples = rd_be32(adx_data + 12);
     if (channels < 1 || channels > 2) return false;
-    size_t est_bytes = 0;
-    if (encoding == 0x10) {
-        size_t mp2_frames = (static_cast<size_t>(total_samples) + 1151u) / 1152u;
-        est_bytes = std::min(max_bytes, static_cast<size_t>(data_off) + mp2_frames * 1024u + 1024u);
-    } else {
-        size_t blocks = (static_cast<size_t>(total_samples) + 31u) / 32u;
-        est_bytes = std::min(max_bytes, static_cast<size_t>(data_off) + blocks * 18u * channels + 64u);
+
+    {
+        std::lock_guard<std::mutex> lock(mtx_);
+        auto old = adx_streams_.find(handle);
+        if (old != adx_streams_.end()) {
+            old->second.active = false;
+            old->second.release_buffers();
+        }
     }
 
-    std::vector<uint8_t> raw(adx_data, adx_data + est_bytes);
     AdxStream s;
-    if (!s.init_from_memory(std::move(raw))) return false;
+    if (encoding == 0x10) {
+        // Decode CRI AHX directly from guest memory without copying raw bytes first
+        size_t mp2_frames = (static_cast<size_t>(total_samples) + 1151u) / 1152u;
+        size_t est_bytes = std::min(max_bytes, static_cast<size_t>(data_off) + mp2_frames * 1024u + 1024u);
+        std::vector<int16_t> pcm;
+        int sr = 0;
+        int ch = 0;
+        if (!decode_ahx(adx_data, est_bytes, pcm, sr, ch) || !s.init_from_pcm(std::move(pcm), sr, ch)) {
+            return false;
+        }
+    } else {
+        size_t blocks = (static_cast<size_t>(total_samples) + 31u) / 32u;
+        size_t est_bytes = std::min(max_bytes, static_cast<size_t>(data_off) + blocks * 18u * channels + 64u);
+        constexpr size_t kMaxMemAdxBytes = 16u * 1024u * 1024u;
+        if (est_bytes > kMaxMemAdxBytes) est_bytes = kMaxMemAdxBytes;
+        std::vector<uint8_t> raw(adx_data, adx_data + est_bytes);
+        if (!s.init_from_memory(std::move(raw))) return false;
+    }
 
     std::lock_guard<std::mutex> lock(mtx_);
     auto old = adx_streams_.find(handle);
@@ -604,7 +659,30 @@ bool AudioMixer::adxt_start_mem(uint32_t handle, const uint8_t* adx_data, size_t
 void AudioMixer::adxt_stop(uint32_t handle) {
     std::lock_guard<std::mutex> lock(mtx_);
     auto it = adx_streams_.find(handle);
-    if (it != adx_streams_.end()) it->second.active = false;
+    if (it != adx_streams_.end()) {
+        it->second.active = false;
+        it->second.release_buffers();
+    }
+}
+
+void AudioMixer::adxt_destroy(uint32_t handle) {
+    std::lock_guard<std::mutex> lock(mtx_);
+    adx_streams_.erase(handle);
+}
+
+size_t AudioMixer::adxt_stream_count() const {
+    std::lock_guard<std::mutex> lock(mtx_);
+    return adx_streams_.size();
+}
+
+size_t AudioMixer::adxt_allocated_bytes() const {
+    std::lock_guard<std::mutex> lock(mtx_);
+    size_t total = 0;
+    for (const auto& kv : adx_streams_) {
+        total += kv.second.data.capacity();
+        total += kv.second.decoded_pcm.capacity() * sizeof(int16_t);
+    }
+    return total;
 }
 
 void AudioMixer::adxt_pause(uint32_t handle, bool paused) {

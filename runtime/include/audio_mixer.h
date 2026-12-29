@@ -50,6 +50,8 @@ struct AdxStream {
     int16_t  curr_l = 0, curr_r = 0;
 
     bool init_from_memory(std::vector<uint8_t>&& raw);
+    bool init_from_pcm(std::vector<int16_t>&& pcm, int sr, int ch);
+    void release_buffers();
     bool decode_next_sample(int16_t& out_l, int16_t& out_r);
     void decode_next_block();
 };
@@ -97,10 +99,13 @@ public:
                          uint64_t base_offset = 0, uint64_t max_size = 0);
     bool adxt_start_mem(uint32_t handle, const uint8_t* adx_data, size_t max_bytes);
     void adxt_stop(uint32_t handle);
+    void adxt_destroy(uint32_t handle);
     void adxt_pause(uint32_t handle, bool paused);
     void adxt_set_vol(uint32_t handle, int vol_db10);
     void adxt_set_pan(uint32_t handle, int pan);
     int  adxt_get_stat(uint32_t handle) const;
+    size_t adxt_stream_count() const;
+    size_t adxt_allocated_bytes() const;
 
     // --- System 2: PS2 VAG ADPCM (SE.MSH / SE.MSB) ---
     bool load_se_bank(const std::string& msh_path, const std::string& msb_path);

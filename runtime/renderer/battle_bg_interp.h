@@ -48,14 +48,16 @@ inline bool compute_battle_bg_scroll_delta(const BattleBgQuad* prev_quads, size_
         float dx;
         float dy;
     };
-    Vote votes[kMaxVotes];
-    size_t n_votes = 0;
+    Vote unique_votes[kMaxVotes];
+    Vote all_votes[kMaxVotes];
+    size_t n_unique = 0;
+    size_t n_all = 0;
 
     constexpr float kMaxDelta = 64.0f;
     constexpr float kUvTol = 0.002f;
     constexpr float kSizeTol = 0.5f;
 
-    for (size_t i = 0; i < cur_count && n_votes < kMaxVotes; ++i) {
+    for (size_t i = 0; i < cur_count && n_all < kMaxVotes; ++i) {
         const BattleBgQuad& cq = cur_quads[i];
         // Ignore thin edge-clipped slivers so only stable tiles vote.
         if (cq.w < 16.0f || cq.h < 16.0f) continue;
@@ -63,7 +65,7 @@ inline bool compute_battle_bg_scroll_delta(const BattleBgQuad* prev_quads, size_
         float best_d2 = kMaxDelta * kMaxDelta * 2.0f + 1.0f;
         float best_dx = 0.0f;
         float best_dy = 0.0f;
-        bool found = false;
+        size_t match_count = 0;
 
         for (size_t j = 0; j < prev_count; ++j) {
             const BattleBgQuad& pq = prev_quads[j];
@@ -76,18 +78,27 @@ inline bool compute_battle_bg_scroll_delta(const BattleBgQuad* prev_quads, size_
             const float dx = cq.x0 - pq.x0;
             const float dy = cq.y0 - pq.y0;
             if (std::fabs(dx) > kMaxDelta || std::fabs(dy) > kMaxDelta) continue;
+            ++match_count;
             const float d2 = dx * dx + dy * dy;
             if (d2 < best_d2) {
                 best_d2 = d2;
                 best_dx = dx;
                 best_dy = dy;
-                found = true;
             }
         }
-        if (found) {
-            votes[n_votes++] = { best_dx, best_dy };
+        if (match_count > 0) {
+            all_votes[n_all++] = { best_dx, best_dy };
+            // Prefer unambiguous tiles that have only one candidate within kMaxDelta.
+            // Repeated small floor tiles (e.g. 16px/32px grid) can otherwise match a
+            // neighboring identical tile when scroll speed exceeds half the tile pitch.
+            if (match_count == 1 && n_unique < kMaxVotes) {
+                unique_votes[n_unique++] = { best_dx, best_dy };
+            }
         }
     }
+
+    const Vote* votes = (n_unique >= 2) ? unique_votes : all_votes;
+    const size_t n_votes = (n_unique >= 2) ? n_unique : n_all;
 
     if (out_total_votes) *out_total_votes = n_votes;
     if (n_votes < 2) {

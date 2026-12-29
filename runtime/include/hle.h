@@ -60,6 +60,12 @@ void hle_print_summary();
 // Expanded-column (64 tiles / 1024px) battle tilemap renderer replacing func_001c2038
 void hle_battle_draw_map(CpuContext& ctx);
 
+// Widescreen-aware event-battle camera-wait completion check replacing func_0019d238 (CMD_198).
+// Clamps the script camera target against the active viewport/map bounds (matching func_001c1830)
+// so 848px widescreen (half_w=424 vs 320) cannot softlock when a script targets near a map edge.
+void clamp_battle_camera_target(EeMemory* mem, uint32_t vp, int32_t& target_x, int32_t& target_y);
+void hle_event_wait_camera(CpuContext& ctx);
+
 // Center battle "OPEN COMBAT" start banner & scrolling text bars in 848px widescreen
 void hle_battle_open_combat_sprite(CpuContext& ctx);
 void hle_battle_open_combat_create(CpuContext& ctx);
@@ -78,6 +84,7 @@ void hle_set_battle_wide_active_for_test(bool active);
 // while in_battle == 0 (ADV embedded event battle), immediately engaging true widescreen.
 void hle_notify_event_battle_map_drawn(EeMemory* mem);
 bool hle_is_event_battle_active();
+bool hle_has_active_adv_bg(EeMemory* mem);
 
 // Record the current frame's battle tilemap camera world coordinates (pixels) from hle_battle_draw_map
 // so GxmRenderer can interpolate all background tiles with a single coherent scroll vector.
@@ -114,5 +121,21 @@ bool hle_is_save_screen_active(EeMemory* mem);
 
 // Fast-forward wrapper for MC async wait loop (func_00122550) when fast_save_screen is enabled.
 void hle_mc_wait_loop(CpuContext& ctx);
+
+// ADV Turbo Jump (R1 + D-Pad Right): fast-forwards read dialogue until the next choice,
+// setup menu, battle start (OPEN COMBAT), movie, scene exit, or any unread text.
+enum class AdvJumpStopReason : int {
+    None       = 0,
+    UnreadText = 1,
+    Choice     = 2,
+    SetupMenu  = 3,
+    SaveScreen = 4,
+    Battle     = 5,
+    Movie      = 6,
+    SceneExit  = 7,
+    Stalled    = 8,
+};
+AdvJumpStopReason hle_check_adv_jump_stop_reason(EeMemory* mem);
+const char* hle_adv_jump_stop_toast(AdvJumpStopReason reason);
 
 } // namespace bfe

@@ -80,10 +80,13 @@ public:
     const GsStats& stats() const { return stats_; }
     uint8_t* vram() { return vram_.data(); }
     void set_widescreen_width(float w) { widescreen_virt_w_ = (w > 640.0f) ? w : 640.0f; }
+    void set_skip_draw(bool skip) { skip_draw_ = skip; }
+    bool skip_draw() const { return skip_draw_; }
 
 private:
     IRenderer* renderer_ = nullptr;
     float widescreen_virt_w_ = 640.0f;
+    bool skip_draw_ = false;
     std::vector<uint8_t> vram_;
     GsStats stats_{};
 
