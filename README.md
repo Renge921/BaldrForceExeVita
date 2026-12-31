@@ -118,14 +118,6 @@ PS Vita / Linux でのゲーム本体操作（タイトル・ADV・バトル）�
 
 ---
 
-## ドキュメント
-
-- [取扱説明書・操作一覧](docs/manual.md)
-- [解析レポート](docs/analysis_report.md)
-- [キャラクターボイス形式解析](docs/voice_format.md)
-- [開発進捗・HLE 実装一覧](docs/progress.md)
-
----
 
 ## ライセンス
 
