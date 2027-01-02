@@ -299,14 +299,18 @@ void Vif1Vu1::execute_dma_channel(int ch, DmaChannelState& s) {
     }
 
     // Chain mode: zero-copy streaming directly from PS2 Main RAM / Scratchpad!
-    // Eliminates ~2.0-2.5 MB/frame of dma_stream_ memcpy on title, menus, and 2D battle.
+    // Cache ram/spr pointers outside the loop to eliminate per-tag mem_->translate() calls.
+    uint8_t* const __restrict ram = mem_->main_ram();
+    uint8_t* const __restrict spr = mem_->scratchpad();
+    auto resolve_dma_ptr = [ram, spr](uint32_t addr) -> const uint8_t* {
+        if (__builtin_expect((addr & 0x80000000u) == 0u, 1)) {
+            return ram + (addr & 0x01FFFFFFu);
+        }
+        return spr + (addr & 0x3FFFu);
+    };
     auto feed_mem = [&](uint32_t addr, uint32_t qwc) {
         if (qwc == 0) return;
-        uint32_t ea = (addr & 0x80000000u)
-                          ? (EeMemory::SCRATCHPAD_BASE + (addr & 0x3FFFu))
-                          : (addr & 0x1FFFFFFFu);
-        const uint8_t* ptr = mem_->translate(ea);
-        if (!ptr) return;
+        const uint8_t* ptr = resolve_dma_ptr(addr);
         size_t bytes = static_cast<size_t>(qwc) * 16u;
         if (ch == 2) {
             if (gs_) gs_->process_gif_packet(ptr, bytes, false, true);
@@ -318,11 +322,7 @@ void Vif1Vu1::execute_dma_channel(int ch, DmaChannelState& s) {
     uint32_t call_stack[2] = { 0, 0 };
     int asp = 0;
     for (int iter = 0; iter < 65536; ++iter) {
-        uint32_t tag_ea = (s.tadr & 0x80000000u)
-                              ? (EeMemory::SCRATCHPAD_BASE + (s.tadr & 0x3FFFu))
-                              : (s.tadr & 0x1FFFFFFFu);
-        const uint8_t* tp = mem_->translate(tag_ea);
-        if (!tp) break;
+        const uint8_t* tp = resolve_dma_ptr(s.tadr);
 
         uint32_t tag0 = 0, tag1 = 0, tag2 = 0, tag3 = 0;
         std::memcpy(&tag0, tp + 0, 4);
@@ -566,53 +566,58 @@ void Vif1Vu1::finish_vif_unpack(uint32_t cmd, uint32_t num, uint32_t imm,
 void Vif1Vu1::process_vif1_words(const uint32_t* words, size_t count) {
     size_t i = 0;
     while (i < count) {
-        if (vif_direct_rem_words_ > 0) {
-            size_t take = std::min(static_cast<size_t>(vif_direct_rem_words_), count - i);
-            feed_direct_words(words + i, take);
-            i += take;
-            vif_direct_rem_words_ -= static_cast<uint32_t>(take);
-            continue;
-        }
-        if (vif_unpack_rem_words_ > 0) {
-            size_t take = std::min(static_cast<size_t>(vif_unpack_rem_words_), count - i);
-            vif_unpack_buf_.insert(vif_unpack_buf_.end(), words + i, words + i + take);
-            i += take;
-            vif_unpack_rem_words_ -= static_cast<uint32_t>(take);
-            if (vif_unpack_rem_words_ == 0) {
-                finish_vif_unpack(vif_unpack_cmd_, vif_unpack_num_, vif_unpack_imm_,
-                                  vif_unpack_buf_.data(), vif_unpack_buf_.size());
-                vif_unpack_buf_.clear();
+        if (__builtin_expect((vif_direct_rem_words_ | vif_unpack_rem_words_ | vif_mpg_rem_words_ |
+                              vif_stmask_rem_ | vif_strow_rem_ | vif_stcol_rem_) != 0u, 0)) {
+            if (vif_direct_rem_words_ > 0) {
+                size_t take = std::min(static_cast<size_t>(vif_direct_rem_words_), count - i);
+                feed_direct_words(words + i, take);
+                i += take;
+                vif_direct_rem_words_ -= static_cast<uint32_t>(take);
+                continue;
             }
-            continue;
-        }
-        if (vif_mpg_rem_words_ > 0) {
-            size_t take = std::min(static_cast<size_t>(vif_mpg_rem_words_), count - i);
-            for (size_t w = 0; w < take; ++w) {
-                uint32_t v = words[i++];
-                std::memcpy(vu1_code_.data() + vif_mpg_dst_byte_, &v, 4);
-                vif_mpg_dst_byte_ = (vif_mpg_dst_byte_ + 4u) % VU1_CODE_SIZE;
+            if (vif_unpack_rem_words_ > 0) {
+                size_t take = std::min(static_cast<size_t>(vif_unpack_rem_words_), count - i);
+                size_t old_sz = vif_unpack_buf_.size();
+                vif_unpack_buf_.resize(old_sz + take);
+                std::memcpy(vif_unpack_buf_.data() + old_sz, words + i, take * sizeof(uint32_t));
+                i += take;
+                vif_unpack_rem_words_ -= static_cast<uint32_t>(take);
+                if (vif_unpack_rem_words_ == 0) {
+                    finish_vif_unpack(vif_unpack_cmd_, vif_unpack_num_, vif_unpack_imm_,
+                                      vif_unpack_buf_.data(), vif_unpack_buf_.size());
+                    vif_unpack_buf_.clear();
+                }
+                continue;
             }
-            vif_mpg_rem_words_ -= static_cast<uint32_t>(take);
-            continue;
-        }
-        if (vif_stmask_rem_ > 0) {
-            vif_mask_ = words[i++];
-            vif_stmask_rem_ = 0;
-            continue;
-        }
-        if (vif_strow_rem_ > 0) {
-            while (vif_strow_rem_ > 0 && i < count) {
-                vif_row_[4u - vif_strow_rem_] = words[i++];
-                --vif_strow_rem_;
+            if (vif_mpg_rem_words_ > 0) {
+                size_t take = std::min(static_cast<size_t>(vif_mpg_rem_words_), count - i);
+                for (size_t w = 0; w < take; ++w) {
+                    uint32_t v = words[i++];
+                    std::memcpy(vu1_code_.data() + vif_mpg_dst_byte_, &v, 4);
+                    vif_mpg_dst_byte_ = (vif_mpg_dst_byte_ + 4u) % VU1_CODE_SIZE;
+                }
+                vif_mpg_rem_words_ -= static_cast<uint32_t>(take);
+                continue;
             }
-            continue;
-        }
-        if (vif_stcol_rem_ > 0) {
-            while (vif_stcol_rem_ > 0 && i < count) {
-                vif_col_[4u - vif_stcol_rem_] = words[i++];
-                --vif_stcol_rem_;
+            if (vif_stmask_rem_ > 0) {
+                vif_mask_ = words[i++];
+                vif_stmask_rem_ = 0;
+                continue;
             }
-            continue;
+            if (vif_strow_rem_ > 0) {
+                while (vif_strow_rem_ > 0 && i < count) {
+                    vif_row_[4u - vif_strow_rem_] = words[i++];
+                    --vif_strow_rem_;
+                }
+                continue;
+            }
+            if (vif_stcol_rem_ > 0) {
+                while (vif_stcol_rem_ > 0 && i < count) {
+                    vif_col_[4u - vif_stcol_rem_] = words[i++];
+                    --vif_stcol_rem_;
+                }
+                continue;
+            }
         }
 
         uint32_t code = words[i++];

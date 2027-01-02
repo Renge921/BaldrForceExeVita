@@ -3,8 +3,10 @@
 #include "renderer.h"
 #include "display_transform.h"
 #include "battle_bg_interp.h"
+#include "quad_interp.h"
 #include "overlay_ui.h"
 #include "gotf_font.h"
+#include "force_crash_list.h"
 #include "weapon_chart.h"
 #include "generated_shaders.h"
 #include "png_writer.h"
@@ -107,6 +109,78 @@ struct GxmTexEntry {
     int    width = 0;
     int    height = 0;
     SceGxmTexture gxm_tex{};
+};
+
+// O(1) flat open-addressing texture table for Core 1 GXM draw dispatch
+// (eliminates std::unordered_map pointer-chasing across 2x draw passes per 30Hz battle frame).
+class GxmTexTable {
+public:
+    static constexpr size_t kCap = 8192u; // power of 2
+
+    struct Slot {
+        uint64_t    key = 0;
+        GxmTexEntry entry{};
+    };
+
+    void ensure_alloc() {
+        if (!slots_) {
+            slots_.reset(new (std::nothrow) Slot[kCap]());
+        }
+    }
+
+    void clear() {
+        if (slots_) {
+            for (size_t i = 0; i < kCap; ++i) slots_[i].key = 0;
+        }
+        count_ = 0;
+    }
+
+    GxmTexEntry* find(uint64_t key) const {
+        if (!slots_ || key == 0) return nullptr;
+        size_t idx = static_cast<size_t>((key ^ (key >> 33)) & (kCap - 1u));
+        for (size_t probe = 0; probe < kCap; ++probe) {
+            uint64_t k = slots_[idx].key;
+            if (k == key) return &slots_[idx].entry;
+            if (k == 0) return nullptr;
+            idx = (idx + 1u) & (kCap - 1u);
+        }
+        return nullptr;
+    }
+
+    GxmTexEntry* insert_or_assign(uint64_t key, const GxmTexEntry& e) {
+        if (key == 0) return nullptr;
+        ensure_alloc();
+        if (!slots_) return nullptr;
+        if (count_ >= (kCap * 3u) / 4u) clear();
+        size_t idx = static_cast<size_t>((key ^ (key >> 33)) & (kCap - 1u));
+        for (size_t probe = 0; probe < kCap; ++probe) {
+            uint64_t k = slots_[idx].key;
+            if (k == key) {
+                slots_[idx].entry = e;
+                return &slots_[idx].entry;
+            }
+            if (k == 0) {
+                slots_[idx].key = key;
+                slots_[idx].entry = e;
+                ++count_;
+                return &slots_[idx].entry;
+            }
+            idx = (idx + 1u) & (kCap - 1u);
+        }
+        return nullptr;
+    }
+
+private:
+    std::unique_ptr<Slot[]> slots_;
+    size_t count_ = 0;
+};
+
+struct CachedQuadInfo {
+    uint64_t tex_key;
+    uint32_t vtx_start;
+    float    cx, cy, w, h;
+    float    u0, v0, u1, v1;
+    uint8_t  flags;
 };
 
 #if BFE_HAS_COMPILED_GXM_SHADERS
@@ -382,6 +456,7 @@ public:
                 render_thread_running_ = true;
             }
         }
+        update_cached_transforms();
         if (!render_thread_running_) {
             begin_frame();
         }
@@ -550,12 +625,26 @@ public:
 #endif
     }
 
+    void update_cached_transforms() {
+        cached_tr_bg_ = compute_screen_transform(kVitaWidth, kVitaHeight, frame_disp_cfg_, true);
+        cached_tr_ui_ = compute_screen_transform(kVitaWidth, kVitaHeight, frame_disp_cfg_, false);
+        const bool wide_active =
+            frame_disp_cfg_.event_battle_active ||
+            (frame_disp_cfg_.adv_mode == AdvDisplayMode::WIDE_16_9);
+        cached_need_adv_layer_check_ =
+            wide_active &&
+            (frame_disp_cfg_.scene_mode == SceneMode::AdvNormal ||
+             frame_disp_cfg_.scene_mode == SceneMode::AdvHideWindow ||
+             (frame_disp_cfg_.event_battle_active && frame_disp_cfg_.scene_mode == SceneMode::Other));
+    }
+
     void set_display_config(const DisplayConfig& disp, const AppConfig& cfg) override {
         disp_cfg_ = disp;
         app_cfg_ = cfg;
 #if BFE_HAS_COMPILED_GXM_SHADERS
         if (!render_thread_running_ || packets_[cur_pkt_idx_].verts_count == 0) {
             frame_disp_cfg_ = disp;
+            update_cached_transforms();
         }
 #else
         frame_disp_cfg_ = disp;
@@ -637,7 +726,8 @@ public:
             adv_ui_started_ = false;
             frame_disp_cfg_ = disp_cfg_;
             frame_disp_cfg_.battle_cam_valid = false;
-            if (tex_arena_cap_ > 0 && approx_arena_used_ > (tex_arena_cap_ * 13u) / 20u) {
+            update_cached_transforms();
+            if (tex_arena_cap_ > 0 && approx_arena_used_ > (tex_arena_cap_ * 3u) / 4u) {
                 next.reset_arena = true;
                 known_tex_clear();
                 last_known_tex_key_ = 0;
@@ -775,7 +865,7 @@ public:
             return false;
         }
         if (key != 0 && key == last_tex_key_ && last_tex_ptr_ != nullptr) return true;
-        return textures_.find(key) != textures_.end();
+        return textures_.find(key) != nullptr;
 #else
         return sw_textures_.find(key) != sw_textures_.end();
 #endif
@@ -833,8 +923,10 @@ public:
             GxmVertex* __restrict dst = pkt.verts.get() + start;
             const float* __restrict lut = u8_to_float_;
             const bool is_battle_bg = (verts[0].z <= -1.5f);
-            const bool is_bg = is_adv_wide_bg_layer(verts, count, textured, frame_disp_cfg_, adv_ui_started_);
-            const ScreenTransform2D tr = compute_screen_transform(kVitaWidth, kVitaHeight, frame_disp_cfg_, is_bg);
+            const ScreenTransform2D& tr = cached_need_adv_layer_check_
+                ? (is_adv_wide_bg_layer(verts, count, textured, frame_disp_cfg_, adv_ui_started_)
+                       ? cached_tr_bg_ : cached_tr_ui_)
+                : cached_tr_ui_;
             for (size_t i = 0; i < count; ++i) {
                 const GsVertex& v = verts[i];
                 float z = v.z;
@@ -896,9 +988,8 @@ public:
             if (tex_key == last_tex_key_ && last_tex_ptr_ != nullptr) {
                 tex_ptr = last_tex_ptr_;
             } else {
-                auto it = textures_.find(tex_key);
-                if (it != textures_.end()) {
-                    tex_ptr = &it->second.gxm_tex;
+                if (GxmTexEntry* te = textures_.find(tex_key)) {
+                    tex_ptr = &te->gxm_tex;
                     last_tex_key_ = tex_key;
                     last_tex_ptr_ = tex_ptr;
                 }
@@ -1027,9 +1118,10 @@ private:
 
     void upload_texture_gxm(uint64_t key, int width, int height, const uint32_t* rgba8) {
         if (!tex_arena_base_ || !rgba8 || width <= 0 || height <= 0) return;
-        auto it = textures_.find(key);
-        if (it != textures_.end() && it->second.width == width && it->second.height == height) {
-            return;
+        if (GxmTexEntry* existing = textures_.find(key)) {
+            if (existing->width == width && existing->height == height) {
+                return;
+            }
         }
         uint32_t stride = (static_cast<uint32_t>(width) + 7u) & ~7u;
         uint32_t bytes  = stride * static_cast<uint32_t>(height) * 4u;
@@ -1071,10 +1163,10 @@ private:
         sceGxmTextureSetMagFilter(&entry.gxm_tex, SCE_GXM_TEXTURE_FILTER_LINEAR);
         sceGxmTextureSetUAddrMode(&entry.gxm_tex, SCE_GXM_TEXTURE_ADDR_CLAMP);
         sceGxmTextureSetVAddrMode(&entry.gxm_tex, SCE_GXM_TEXTURE_ADDR_CLAMP);
-        auto ins = textures_.emplace(key, entry);
-        ins.first->second = entry;
-        last_tex_key_ = key;
-        last_tex_ptr_ = &ins.first->second.gxm_tex;
+        if (GxmTexEntry* ins = textures_.insert_or_assign(key, entry)) {
+            last_tex_key_ = key;
+            last_tex_ptr_ = &ins->gxm_tex;
+        }
     }
 
     SceGxmFragmentProgram* select_fragment_program(const GsBlendState& blend,
@@ -1247,16 +1339,6 @@ private:
         draw_movie_quad(&movie_tex_[movie_tex_idx_], 0.0f, 1.0f);
     }
 
-    struct PrevQuadRef {
-        uint64_t tex_key;
-        uint32_t vtx_start;
-        float    cx, cy, w, h;
-        float    u0, v0, u1, v1;
-        uint8_t  flags; // bit0=textured, bit1=modulate
-        bool     used;
-        int      next;
-    };
-
     void build_interpolated_verts(const GxmFramePacket& pkt, float alpha) {
         size_t n_cur = std::min(pkt.verts_count, static_cast<size_t>(kRingVertCap));
         std::memcpy(interp_verts_.get(), pkt.verts.get(), n_cur * sizeof(GxmVertex));
@@ -1318,55 +1400,57 @@ private:
         }
         const bool shift_bg = coherent_bg && (std::fabs(bg_dx) > 0.01f || std::fabs(bg_dy) > 0.01f);
 
-        constexpr int kBuckets = 256;
-        int heads[kBuckets];
-        std::memset(heads, -1, sizeof(heads));
-        prev_quads_.clear();
+        quad_matcher_.clear();
+        cur_quads_cache_.clear();
 
-        // Index previous frame non-BG quads (6-vertex sprites) by texture key + UV hash
-        for (const auto& cmd : prev_cmds_) {
-            if (cmd.is_battle_bg) continue;
-            if ((cmd.vtx_count % 6u) != 0 || cmd.vtx_start + cmd.vtx_count > prev_verts_count_) continue;
-            uint8_t fl = (cmd.textured ? 1u : 0u) | (cmd.modulate ? 2u : 0u) |
-                         (cmd.blend.enabled ? 4u : 0u) | static_cast<uint8_t>((cmd.blend.c & 3u) << 3);
-            for (size_t off = 0; off < cmd.vtx_count; off += 6u) {
-                const GxmVertex* q = pv + cmd.vtx_start + off;
-                float min_x = q[0].x, max_x = q[0].x;
-                float min_y = q[0].y, max_y = q[0].y;
-                float min_u = q[0].u, max_u = q[0].u;
-                float min_v = q[0].v, max_v = q[0].v;
-                for (int k = 1; k < 6; ++k) {
-                    if (q[k].x < min_x) min_x = q[k].x;
-                    if (q[k].x > max_x) max_x = q[k].x;
-                    if (q[k].y < min_y) min_y = q[k].y;
-                    if (q[k].y > max_y) max_y = q[k].y;
-                    if (q[k].u < min_u) min_u = q[k].u;
-                    if (q[k].u > max_u) max_u = q[k].u;
-                    if (q[k].v < min_v) min_v = q[k].v;
-                    if (q[k].v > max_v) max_v = q[k].v;
+        // Index previous frame non-BG quads (6-vertex sprites) into 64x64px 2D spatial hash.
+        // Reuse cached AABBs from the previous frame when available to cut per-quad min/max work in half.
+        if (!prev_quads_cache_.empty()) {
+            quad_matcher_.reserve(prev_quads_cache_.size());
+            for (const auto& pq : prev_quads_cache_) {
+                quad_matcher_.add_prev(
+                    pq.tex_key, pq.vtx_start,
+                    pq.cx, pq.cy, pq.w, pq.h,
+                    pq.u0, pq.v0, pq.u1, pq.v1,
+                    pq.flags);
+            }
+        } else {
+            for (const auto& cmd : prev_cmds_) {
+                if (cmd.is_battle_bg) continue;
+                if ((cmd.vtx_count % 6u) != 0 || cmd.vtx_start + cmd.vtx_count > prev_verts_count_) continue;
+                uint8_t fl = (cmd.textured ? 1u : 0u) | (cmd.modulate ? 2u : 0u) |
+                             (cmd.blend.enabled ? 4u : 0u) | static_cast<uint8_t>((cmd.blend.c & 3u) << 3);
+                for (size_t off = 0; off < cmd.vtx_count; off += 6u) {
+                    const GxmVertex* q = pv + cmd.vtx_start + off;
+                    float min_x = q[0].x, max_x = q[0].x;
+                    float min_y = q[0].y, max_y = q[0].y;
+                    float min_u = q[0].u, max_u = q[0].u;
+                    float min_v = q[0].v, max_v = q[0].v;
+                    for (int k = 1; k < 6; ++k) {
+                        if (q[k].x < min_x) min_x = q[k].x;
+                        if (q[k].x > max_x) max_x = q[k].x;
+                        if (q[k].y < min_y) min_y = q[k].y;
+                        if (q[k].y > max_y) max_y = q[k].y;
+                        if (q[k].u < min_u) min_u = q[k].u;
+                        if (q[k].u > max_u) max_u = q[k].u;
+                        if (q[k].v < min_v) min_v = q[k].v;
+                        if (q[k].v > max_v) max_v = q[k].v;
+                    }
+                    quad_matcher_.add_prev(
+                        cmd.tex_key,
+                        static_cast<uint32_t>(cmd.vtx_start + off),
+                        0.5f * (min_x + max_x),
+                        0.5f * (min_y + max_y),
+                        max_x - min_x,
+                        max_y - min_y,
+                        min_u, min_v, max_u, max_v,
+                        fl);
                 }
-                uint32_t uv_h = static_cast<uint32_t>(min_u * 255.0f) ^ (static_cast<uint32_t>(min_v * 255.0f) << 4);
-                int b = static_cast<int>((cmd.tex_key ^ (cmd.tex_key >> 17) ^ fl ^ uv_h) & (kBuckets - 1));
-                int idx = static_cast<int>(prev_quads_.size());
-                prev_quads_.push_back({
-                    cmd.tex_key,
-                    static_cast<uint32_t>(cmd.vtx_start + off),
-                    0.5f * (min_x + max_x),
-                    0.5f * (min_y + max_y),
-                    max_x - min_x,
-                    max_y - min_y,
-                    min_u, min_v, max_u, max_v,
-                    fl,
-                    false,
-                    heads[b]
-                });
-                heads[b] = idx;
             }
         }
 
         // Match current frame non-BG quads against previous frame; shift battle-BG quads coherently
         GxmVertex* iv = interp_verts_.get();
-        constexpr float kMaxDistSq = 64.0f * 64.0f;
         const float prev_bg_sx = alpha * bg_dx;
         const float prev_bg_sy = alpha * bg_dy;
         const float cur_bg_sx  = -(1.0f - alpha) * bg_dx;
@@ -1431,41 +1515,28 @@ private:
                     if (q[k].v < min_v) min_v = q[k].v;
                     if (q[k].v > max_v) max_v = q[k].v;
                 }
-                uint32_t uv_h = static_cast<uint32_t>(min_u * 255.0f) ^ (static_cast<uint32_t>(min_v * 255.0f) << 4);
-                int b = static_cast<int>((cmd.tex_key ^ (cmd.tex_key >> 17) ^ fl ^ uv_h) & (kBuckets - 1));
-                if (heads[b] < 0) continue;
 
                 float cx = 0.5f * (min_x + max_x);
                 float cy = 0.5f * (min_y + max_y);
                 float qw = max_x - min_x;
                 float qh = max_y - min_y;
-                float tol_w = cmd.textured ? std::max(4.0f, qw * 0.25f) : 1.0f;
-                float tol_h = cmd.textured ? std::max(4.0f, qh * 0.25f) : 1.0f;
-                float max_d2 = cmd.textured ? kMaxDistSq : 1.0f; // Untextured quads: fade-only at stationary position
 
-                int best = -1;
-                float best_d2 = max_d2;
-                for (int idx = heads[b]; idx >= 0; idx = prev_quads_[idx].next) {
-                    const PrevQuadRef& pr = prev_quads_[idx];
-                    if (pr.used || pr.tex_key != cmd.tex_key || pr.flags != fl) continue;
-                    if (cmd.textured) {
-                        if (std::fabs(pr.u0 - min_u) > 0.002f || std::fabs(pr.v0 - min_v) > 0.002f ||
-                            std::fabs(pr.u1 - max_u) > 0.002f || std::fabs(pr.v1 - max_v) > 0.002f) {
-                            continue;
-                        }
-                    }
-                    if (std::fabs(pr.w - qw) > tol_w || std::fabs(pr.h - qh) > tol_h) continue;
-                    float dx = cx - pr.cx;
-                    float dy = cy - pr.cy;
-                    float d2 = dx * dx + dy * dy;
-                    if (d2 < best_d2) {
-                        best_d2 = d2;
-                        best = idx;
-                    }
-                }
+                cur_quads_cache_.push_back({
+                    cmd.tex_key,
+                    static_cast<uint32_t>(cmd.vtx_start + off),
+                    cx, cy, qw, qh,
+                    min_u, min_v, max_u, max_v,
+                    fl
+                });
+
+                float best_d2 = 0.0f;
+                int best = quad_matcher_.match_and_consume(
+                    cmd.tex_key, fl, cmd.textured,
+                    cx, cy, qw, qh,
+                    min_u, min_v, max_u, max_v,
+                    best_d2);
                 if (best >= 0) {
-                    prev_quads_[best].used = true;
-                    const GxmVertex* pq = pv + prev_quads_[best].vtx_start;
+                    const GxmVertex* pq = pv + quad_matcher_.quads()[best].vtx_start;
                     if (cmd.textured && best_d2 > 0.01f) {
                         for (int k = 0; k < 6; ++k) {
                             q[k].x = pq[k].x + (q[k].x - pq[k].x) * alpha;
@@ -1506,9 +1577,8 @@ private:
                 if (cmd.tex_key == last_tex_key_ && last_tex_ptr_ != nullptr) {
                     tex_ptr = last_tex_ptr_;
                 } else {
-                    auto it = textures_.find(cmd.tex_key);
-                    if (it != textures_.end()) {
-                        tex_ptr = &it->second.gxm_tex;
+                    if (GxmTexEntry* te = textures_.find(cmd.tex_key)) {
+                        tex_ptr = &te->gxm_tex;
                         last_tex_key_ = cmd.tex_key;
                         last_tex_ptr_ = tex_ptr;
                     } else {
@@ -1595,6 +1665,7 @@ private:
             last_tex_ptr_ = nullptr;
             tex_arena_used_ = 0;
             prev_valid_ = false;
+            prev_quads_cache_.clear();
             prev_battle_cam_valid_ = false;
         }
         for (const auto& up : pkt.uploads) {
@@ -1606,6 +1677,7 @@ private:
                 last_tex_ptr_ = nullptr;
                 tex_arena_used_ = 0;
                 prev_valid_ = false;
+                prev_quads_cache_.clear();
                 prev_battle_cam_valid_ = false;
             }
             if (up.pixels) {
@@ -1628,10 +1700,12 @@ private:
         }
 
         // Emit interpolated intermediate frames across extra VSyncs (e.g., 30Hz logic -> 60fps smooth display)
+        bool built_cur_quads = false;
         if (extra > 0 && prev_valid_ && prev_verts_ && interp_verts_ && pkt.verts_count > 0) {
             for (int step = 1; step <= extra; ++step) {
                 float alpha = static_cast<float>(step) / static_cast<float>(extra + 1);
                 build_interpolated_verts(pkt, alpha);
+                built_cur_quads = true;
                 submit_scene_with_verts(interp_verts_.get(), interp_verts_count_, interp_cmds_);
             }
         } else if (extra > 0) {
@@ -1653,6 +1727,11 @@ private:
             }
             prev_verts_count_ = n_snap;
             prev_cmds_ = pkt.cmds;
+            if (built_cur_quads && n_snap > 0) {
+                prev_quads_cache_.swap(cur_quads_cache_);
+            } else {
+                prev_quads_cache_.clear();
+            }
             prev_valid_ = (n_snap > 0);
             prev_battle_cam_valid_ = (n_snap > 0) && pkt.battle_cam_valid;
             prev_battle_cam_x_ = pkt.battle_cam_x;
@@ -2158,7 +2237,10 @@ private:
     void*                     depth_data_ = nullptr;
     SceGxmDepthStencilSurface depth_surf_{};
 
-    std::unordered_map<uint64_t, GxmTexEntry> textures_;
+    GxmTexTable textures_;
+    ScreenTransform2D cached_tr_bg_{};
+    ScreenTransform2D cached_tr_ui_{};
+    bool cached_need_adv_layer_check_ = false;
     size_t vtx_cursor_ = 0;
 
 #if BFE_HAS_COMPILED_GXM_SHADERS
@@ -2274,7 +2356,9 @@ private:
     size_t                       interp_verts_count_ = 0;
     std::vector<GxmDrawCmd>      prev_cmds_;
     std::vector<GxmDrawCmd>      interp_cmds_;
-    std::vector<PrevQuadRef>     prev_quads_;
+    std::vector<CachedQuadInfo>  prev_quads_cache_;
+    std::vector<CachedQuadInfo>  cur_quads_cache_;
+    QuadSpatialMatcher           quad_matcher_;
     bool                         prev_valid_ = false;
     bool                         prev_battle_cam_valid_ = false;
     int32_t                      prev_battle_cam_x_ = 0;
@@ -2364,17 +2448,30 @@ private:
             }
         }
 
-        // 2. Weapon development chart (opened from overlay menu) OR lightweight settings overlay menu (L1+R1+SELECT)
-        if (disp_cfg_.overlay.chart_open) {
-            const uint64_t csig = disp_cfg_.overlay.chart_snapshot.status_hash ^
-                                  (static_cast<uint64_t>(disp_cfg_.overlay.chart_tab & 0xF) << 56) ^
-                                  (static_cast<uint64_t>(disp_cfg_.overlay.chart_selected_id & 0xFF) << 48) ^
-                                  (global_gotf_font().is_loaded() ? 0x5500000000000000ull : 0xAA00000000000000ull);
+        // 2. Weapon development chart / Force Crash list (opened from overlay menu) OR lightweight settings overlay menu (L1+R1+SELECT)
+        if (disp_cfg_.overlay.chart_open || disp_cfg_.overlay.fc_list_open) {
+            uint64_t csig = 0;
+            if (disp_cfg_.overlay.chart_open) {
+                csig = disp_cfg_.overlay.chart_snapshot.status_hash ^
+                       (static_cast<uint64_t>(disp_cfg_.overlay.chart_tab & 0xF) << 56) ^
+                       (static_cast<uint64_t>(disp_cfg_.overlay.chart_selected_id & 0xFF) << 48) ^
+                       (global_gotf_font().is_loaded() ? 0x5500000000000000ull : 0xAA00000000000000ull);
+            } else {
+                csig = disp_cfg_.overlay.fc_snapshot.status_hash ^
+                       (static_cast<uint64_t>(disp_cfg_.overlay.fc_tab & 0xF) << 56) ^
+                       (static_cast<uint64_t>(disp_cfg_.overlay.fc_selected_id & 0xFF) << 48) ^
+                       (global_gotf_font().is_loaded() ? 0x3300000000000000ull : 0xCC00000000000000ull);
+            }
             if (csig != chart_sig_ || chart_tex_key_ == 0 || !known_tex_contains(chart_tex_key_)) {
                 chart_sig_ = csig;
                 chart_tex_key_ = 0xBEEF000000050000ull + (++wp_gen_);
-                OverlayUiCanvas::render_weapon_chart(disp_cfg_.overlay, global_weapon_chart_data(),
-                                                     global_gotf_font(), overlay_chart_rgba_);
+                if (disp_cfg_.overlay.chart_open) {
+                    OverlayUiCanvas::render_weapon_chart(disp_cfg_.overlay, global_weapon_chart_data(),
+                                                         global_gotf_font(), overlay_chart_rgba_);
+                } else {
+                    OverlayUiCanvas::render_force_crash_list(disp_cfg_.overlay, global_force_crash_list_data(),
+                                                             global_gotf_font(), overlay_chart_rgba_);
+                }
                 upload_texture(chart_tex_key_, OverlayUiCanvas::kChartW, OverlayUiCanvas::kChartH,
                                overlay_chart_rgba_.data());
             }

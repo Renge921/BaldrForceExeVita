@@ -1,5 +1,6 @@
 #pragma once
 
+#include "force_crash_list.h"
 #include "weapon_chart.h"
 #include <cstdint>
 #include <string>
@@ -35,7 +36,7 @@ struct AppConfig {
 
 struct OverlayMenuState {
     bool        open = false;
-    int         cursor = 0; // 0: ADV Display, 1: ADV Touch, 2: 4:3 Wallpaper, 3: Voice Continue, 4: Cross-Route Skip, 5: Fast Save Screen, 6: Weapon Chart, 7: Close
+    int         cursor = 0; // 0: ADV Display, 1: ADV Touch, 2: 4:3 Wallpaper, 3: Voice Continue, 4: Cross-Route Skip, 5: Fast Save Screen, 6: Weapon Chart, 7: Force Crash List, 8: Close
     bool        confirm_open = false;
     int         confirm_cursor = 0; // 0: OK, 1: CANCEL
     int         confirm_backlog_idx = -1;
@@ -45,6 +46,10 @@ struct OverlayMenuState {
     int         chart_tab = 0;         // 0: ALL, 1: MELEE, 2: SHOT
     int         chart_selected_id = 0; // 0..62
     WeaponChartSnapshot chart_snapshot{};
+    bool        fc_list_open = false;
+    int         fc_tab = 0;            // 0: ALL, 1: MELEE, 2: SHOT
+    int         fc_selected_id = 0;    // 0..20
+    ForceCrashSnapshot fc_snapshot{};
     std::string toast_text;
     int         toast_frames = 0;
 };
@@ -105,12 +110,19 @@ public:
     bool is_menu_open() const { return disp_.overlay.open; }
     bool is_confirm_open() const { return disp_.overlay.confirm_open; }
     bool is_chart_open() const { return disp_.overlay.chart_open; }
-    bool is_any_overlay_open() const { return disp_.overlay.open || disp_.overlay.confirm_open || disp_.overlay.chart_open; }
+    bool is_fc_list_open() const { return disp_.overlay.fc_list_open; }
+    bool is_any_overlay_open() const {
+        return disp_.overlay.open || disp_.overlay.confirm_open || disp_.overlay.chart_open || disp_.overlay.fc_list_open;
+    }
     int  confirm_backlog_idx() const { return disp_.overlay.confirm_backlog_idx; }
 
     void open_weapon_chart();
     void close_weapon_chart();
     void set_weapon_chart_snapshot(const WeaponChartSnapshot& snap);
+
+    void open_fc_list();
+    void close_fc_list();
+    void set_fc_list_snapshot(const ForceCrashSnapshot& snap);
 
     void open_jump_confirm(int backlog_idx);
     void close_confirm();

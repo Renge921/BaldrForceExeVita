@@ -1,4 +1,5 @@
 #include "overlay_ui.h"
+#include "force_crash_list.h"
 #include "gotf_font.h"
 #include "weapon_chart.h"
 
@@ -144,7 +145,7 @@ void OverlayUiCanvas::render_menu(const DisplayConfig& disp, const AppConfig& cf
     fill_rect(buf, kMenuW, kMenuH, 2, 34, kMenuW - 2, 36, kCyanDim);
     draw_text(buf, kMenuW, kMenuH, 16, 11, "BALDR FORCE VITA SETTINGS", kCyan, 2);
 
-    const char* labels[8] = {
+    const char* labels[9] = {
         "ADV DISPLAY MODE",
         "ADV TOUCH CONTROLS",
         "4:3 WALLPAPER",
@@ -152,9 +153,10 @@ void OverlayUiCanvas::render_menu(const DisplayConfig& disp, const AppConfig& cf
         "CROSS-ROUTE SKIP",
         "FAST SAVE SCREEN",
         "WEAPON DEV CHART",
+        "FORCE CRASH LIST",
         "CLOSE MENU"
     };
-    std::string vals[8] = {
+    std::string vals[9] = {
         cfg.adv_display_mode == AdvDisplayMode::WIDE_16_9 ? "< 16:9 WIDE >" : "< 4:3 FIT >",
         cfg.touch_enabled ? "< ON >" : "< OFF >",
         cfg.wallpaper_enabled ? "< ON >" : "< OFF >",
@@ -162,10 +164,11 @@ void OverlayUiCanvas::render_menu(const DisplayConfig& disp, const AppConfig& cf
         cfg.cross_route_read_skip ? "< ON >" : "< OFF >",
         cfg.fast_save_screen ? "< ON (2X) >" : "< OFF >",
         "[ OPEN ]",
+        "[ OPEN ]",
         ""
     };
 
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < 9; ++i) {
         int ry = 54 + i * 36;
         bool sel = (disp.overlay.cursor == i);
         if (sel) {
@@ -692,6 +695,225 @@ void OverlayUiCanvas::render_weapon_chart(const OverlayMenuState& ov, const Weap
             }
         }
     }
+
+    // Footer bar (y = 481..502)
+    fill_rect(buf, kChartW, kChartH, 2, 480, kChartW - 2, 482, kCyanDim);
+    fill_rect(buf, kChartW, kChartH, 2, 482, kChartW - 2, kChartH - 2, rgba_u32(8, 18, 32, 245));
+    font.draw_ui_utf8(buf, kChartW, kChartH, 16, 484,
+                      "十字キー:移動   L1/R1:切替   ×:戻る   L1+R1+SELECT:全閉", kMuted);
+}
+
+void OverlayUiCanvas::render_force_crash_list(const OverlayMenuState& ov, const ForceCrashListData& data,
+                                              const GotfSmallFont& font, std::vector<uint32_t>& out_rgba) {
+    out_rgba.assign(static_cast<size_t>(kChartW) * static_cast<size_t>(kChartH), rgba_u32(7, 14, 26, 240));
+    uint32_t* buf = out_rgba.data();
+
+    const uint32_t kCyan     = rgba_u32(64, 216, 255, 255);
+    const uint32_t kCyanDim  = rgba_u32(32, 110, 150, 230);
+    const uint32_t kWhite    = rgba_u32(242, 248, 255, 255);
+    const uint32_t kMuted    = rgba_u32(150, 185, 210, 255);
+    const uint32_t kGreen    = rgba_u32(92, 240, 152, 255);
+    const uint32_t kGreenBg  = rgba_u32(16, 56, 40, 235);
+    const uint32_t kGold     = rgba_u32(255, 214, 72, 255);
+    const uint32_t kGoldBg   = rgba_u32(66, 50, 14, 235);
+    const uint32_t kAvailBg  = rgba_u32(18, 66, 98, 240);
+    const uint32_t kOrange   = rgba_u32(255, 162, 64, 255);
+    const uint32_t kLockBg   = rgba_u32(16, 24, 38, 230);
+    const uint32_t kLockBdr  = rgba_u32(68, 92, 118, 220);
+    const uint32_t kSelOuter = rgba_u32(255, 255, 255, 255);
+
+    const auto tab = static_cast<ForceCrashTab>(std::clamp(ov.fc_tab, 0, 2));
+    const auto& ids = data.tab_ids(tab);
+    const int sel_id = data.clamp_selection(tab, ov.fc_selected_id);
+    const auto& snap = ov.fc_snapshot;
+
+    // Outer border & header bar
+    draw_border(buf, kChartW, kChartH, 0, 0, kChartW, kChartH, 2, kCyan);
+    fill_rect(buf, kChartW, kChartH, 2, 2, kChartW - 2, 36, rgba_u32(12, 34, 58, 245));
+    fill_rect(buf, kChartW, kChartH, 2, 36, kChartW - 2, 38, kCyanDim);
+
+    font.draw_ui_utf8(buf, kChartW, kChartH, 14, 11, "フォースクラッシュ一覧", kCyan);
+
+    // Tabs: [全体] [近接] [射撃]
+    const char* tab_names[3] = { "全体", "近接", "射撃" };
+    for (int t = 0; t < 3; ++t) {
+        int tx0 = 264 + t * 88;
+        int tx1 = tx0 + 78;
+        bool active = (t == static_cast<int>(tab));
+        fill_rect(buf, kChartW, kChartH, tx0, 7, tx1, 31,
+                  active ? rgba_u32(24, 96, 148, 250) : rgba_u32(10, 24, 40, 220));
+        draw_border(buf, kChartW, kChartH, tx0, 7, tx1, 31, active ? 2 : 1, active ? kCyan : kCyanDim);
+        int tw = font.measure_ui_utf8(tab_names[t]);
+        font.draw_ui_utf8(buf, kChartW, kChartH, tx0 + std::max(4, (78 - tw) / 2), 11,
+                          tab_names[t], active ? kWhite : kMuted);
+    }
+
+    // Progress summary on top-right
+    char prog_buf[96];
+    std::snprintf(prog_buf, sizeof(prog_buf), "取得済 %d/%d",
+                  snap.owned_count, kForceCrashCount);
+    int pw = font.measure_ui_utf8(prog_buf);
+    font.draw_ui_utf8(buf, kChartW, kChartH, kChartW - pw - 16, 11, prog_buf, kWhite);
+
+    // Scrollable 2-column card viewport (y = 40..380)
+    const int kViewX0   = 4;
+    const int kViewY0   = 40;
+    const int kViewY1   = 380;
+    const int kViewH    = kViewY1 - kViewY0;
+    const int kCardW    = 434;
+    const int kCardH    = 48;
+    const int kColStep  = 448;
+    const int kRowStep  = 54;
+    const int kPadX     = 14;
+    const int kPadY     = 10;
+
+    fill_rect(buf, kChartW, kChartH, kViewX0, kViewY0, kChartW - 4, kViewY1, rgba_u32(6, 12, 22, 235));
+
+    const int n_items  = static_cast<int>(ids.size());
+    const int num_rows = std::max(1, (n_items + 1) / 2);
+    const int content_h = kPadY * 2 + num_rows * kRowStep - (kRowStep - kCardH);
+
+    // Locate selected row for vertical scrolling
+    int sel_row = 0;
+    for (int i = 0; i < n_items; ++i) {
+        if (ids[static_cast<size_t>(i)] == sel_id) {
+            sel_row = i / 2;
+            break;
+        }
+    }
+    const int target_cy = kPadY + sel_row * kRowStep + kCardH / 2;
+    const int max_cam_y = std::max(0, content_h - kViewH);
+    const int cam_y = std::clamp(target_cy - kViewH / 2, 0, max_cam_y);
+
+    // Draw cards clipped to viewport
+    for (int i = 0; i < n_items; ++i) {
+        const int fc_id = ids[static_cast<size_t>(i)];
+        const int row = i / 2;
+        const int col = i % 2;
+        const int x0 = kViewX0 + kPadX + col * kColStep;
+        const int y0 = kViewY0 + kPadY + row * kRowStep - cam_y;
+        const int x1 = x0 + kCardW;
+        const int y1 = y0 + kCardH;
+
+        if (y1 <= kViewY0 || y0 >= kViewY1) continue;
+
+        const auto& info = data.entry(fc_id);
+        const auto& st   = snap.status[static_cast<size_t>(fc_id)];
+        const bool is_sel = (fc_id == sel_id);
+
+        uint32_t bg = kLockBg;
+        uint32_t bdr = kLockBdr;
+        uint32_t st_col = kMuted;
+        const char* st_label = "未解禁";
+        switch (st.state) {
+            case ForceCrashState::Owned:
+                bg = kGreenBg; bdr = kGreen; st_col = kGreen;
+                st_label = (fc_id == 0) ? "初期所持" : "取得済";
+                break;
+            case ForceCrashState::Developing:
+                bg = kGoldBg; bdr = kGold; st_col = kGold;
+                st_label = "開発中";
+                break;
+            case ForceCrashState::Available:
+                bg = kAvailBg; bdr = kCyan; st_col = kCyan;
+                st_label = "開発可能";
+                break;
+            case ForceCrashState::Locked:
+            default:
+                break;
+        }
+
+        // Clip card rectangle to viewport vertically
+        const int cy0 = std::max(y0, kViewY0);
+        const int cy1 = std::min(y1, kViewY1);
+        fill_rect(buf, kChartW, kChartH, x0, cy0, x1, cy1, bg);
+        if (y0 >= kViewY0 && y1 <= kViewY1) {
+            draw_border(buf, kChartW, kChartH, x0, y0, x1, y1, is_sel ? 2 : 1, is_sel ? kSelOuter : bdr);
+            if (is_sel) {
+                draw_border(buf, kChartW, kChartH, x0 - 2, y0 - 2, x1 + 2, y1 + 2, 1, kCyan);
+            }
+        } else {
+            draw_border(buf, kChartW, kChartH, x0, cy0, x1, cy1, 1, is_sel ? kSelOuter : bdr);
+        }
+
+        // Draw upper row (category badge + FC name + status badge) if fully inside viewport
+        if (y0 + 5 >= kViewY0 && y0 + 21 <= kViewY1) {
+            const char* cat_tag = info.is_shot ? "[射]" : "[近]";
+            const uint32_t cat_col = info.is_shot ? kCyan : kOrange;
+            font.draw_ui_utf8(buf, kChartW, kChartH, x0 + 8, y0 + 5, cat_tag, cat_col, x0 + 48);
+
+            const int st_w = font.measure_ui_utf8(st_label);
+            const int st_x = x1 - st_w - 10;
+            font.draw_sjis(buf, kChartW, kChartH, x0 + 46, y0 + 5, info.name_sjis.c_str(),
+                           (st.state == ForceCrashState::Locked && !is_sel) ? kMuted : kWhite, st_x - 8);
+            font.draw_ui_utf8(buf, kChartW, kChartH, st_x, y0 + 5, st_label, st_col, x1 - 4);
+        }
+
+        // Draw lower row (route & chapter location) if fully inside viewport
+        if (y0 + 26 >= kViewY0 && y0 + 42 <= kViewY1) {
+            font.draw_ui_utf8(buf, kChartW, kChartH, x0 + 12, y0 + 26,
+                              info.location_utf8.c_str(),
+                              is_sel ? kWhite : kMuted, x1 - 10);
+        }
+    }
+
+    // Vertical scrollbar on right edge of viewport
+    if (max_cam_y > 0) {
+        const int sb_x0 = kChartW - 10;
+        const int sb_x1 = kChartW - 5;
+        const int sb_y0 = kViewY0 + 4;
+        const int sb_y1 = kViewY1 - 4;
+        const int sb_h  = sb_y1 - sb_y0;
+        fill_rect(buf, kChartW, kChartH, sb_x0, sb_y0, sb_x1, sb_y1, rgba_u32(20, 38, 58, 220));
+        const int thumb_h = std::max(24, (sb_h * kViewH) / std::max(1, content_h));
+        const int thumb_y = sb_y0 + ((sb_h - thumb_h) * cam_y) / std::max(1, max_cam_y);
+        fill_rect(buf, kChartW, kChartH, sb_x0, thumb_y, sb_x1, thumb_y + thumb_h, kCyan);
+    }
+
+    // Bottom details panel (y = 382..479)
+    fill_rect(buf, kChartW, kChartH, 2, 381, kChartW - 2, 383, kCyanDim);
+    fill_rect(buf, kChartW, kChartH, 2, 383, kChartW - 2, 480, rgba_u32(10, 24, 42, 245));
+
+    const auto& sel_info = data.entry(sel_id);
+    const auto& sel_st   = snap.status[static_cast<size_t>(sel_id)];
+
+    // Row 1 (y = 390): Name + Category + Heat + Status
+    font.draw_sjis(buf, kChartW, kChartH, 16, 390, sel_info.name_sjis.c_str(), kWhite, 340);
+
+    char meta_buf[96];
+    std::snprintf(meta_buf, sizeof(meta_buf), "系統:%s   ヒート:%d",
+                  sel_info.is_shot ? "射撃" : "近接", static_cast<int>(sel_info.heat));
+    font.draw_ui_utf8(buf, kChartW, kChartH, 356, 390, meta_buf, kMuted, 590);
+
+    const char* detail_st = "状態:未解禁";
+    uint32_t detail_st_col = kMuted;
+    switch (sel_st.state) {
+        case ForceCrashState::Owned:
+            detail_st = (sel_id == 0) ? "状態:初期所持" : "状態:取得済";
+            detail_st_col = kGreen;
+            break;
+        case ForceCrashState::Developing:
+            detail_st = "状態:開発中";
+            detail_st_col = kGold;
+            break;
+        case ForceCrashState::Available:
+            detail_st = "状態:開発可能 (セットアップで開発可能)";
+            detail_st_col = kCyan;
+            break;
+        case ForceCrashState::Locked:
+        default:
+            break;
+    }
+    font.draw_ui_utf8(buf, kChartW, kChartH, 600, 390, detail_st, detail_st_col, kChartW - 12);
+
+    // Row 2 (y = 418): Location (Route & Chapter)
+    font.draw_ui_utf8(buf, kChartW, kChartH, 16, 418, "発生場所:", kCyan, 120);
+    font.draw_ui_utf8(buf, kChartW, kChartH, 108, 418, sel_info.location_utf8.c_str(), kWhite, kChartW - 16);
+
+    // Row 3 (y = 446): Concrete Unlock Condition
+    font.draw_ui_utf8(buf, kChartW, kChartH, 16, 446, "解禁方法:", kCyan, 120);
+    font.draw_ui_utf8(buf, kChartW, kChartH, 108, 446, sel_info.condition_utf8.c_str(),
+                      (sel_st.state == ForceCrashState::Owned) ? kGreen : kGold, kChartW - 16);
 
     // Footer bar (y = 481..502)
     fill_rect(buf, kChartW, kChartH, 2, 480, kChartW - 2, 482, kCyanDim);

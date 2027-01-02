@@ -149,6 +149,7 @@ private:
     PendingHwregSlot pending_slots_[kMaxPendingSlots];
     uint64_t pending_active_mask_ = 0;
     int      active_hwreg_slot_ = -1;
+    int      last_pending_slot_ = -1;
     uint32_t pending_lru_clock_ = 0;
 
     // Last non-pending (direct-to-VRAM) full-texture HWREG hash for O(1) lookup
@@ -184,17 +185,22 @@ private:
     void content_table_clear();
     std::vector<uint32_t> decode_buf_;
 
-    // 1-entry CLUT cache: avoids re-reading & re-hashing 256 CSM1 entries on every streamed tile draw
-    bool     clut_cache_valid_ = false;
-    uint32_t clut_cache_cbp_ = 0;
-    uint32_t clut_cache_cpsm_ = 0;
-    uint32_t clut_cache_csm_ = 0;
-    uint32_t clut_cache_csa_ = 0;
-    int      clut_cache_entries_ = 0;
-    uint64_t clut_cache_sig_ = 0;
-    uint32_t clut_cache_h1_ = 0;
-    uint32_t clut_cache_h2_ = 0;
-    uint32_t clut_cache_rgba_[256] = {};
+    // 16-entry direct-mapped CLUT cache: prevents thrashing when multiple battle enemies,
+    // projectiles, effects, and UI elements alternate between different CLUTs per frame.
+    static constexpr size_t kClutCacheSize = 16u;
+    struct ClutCacheEntry {
+        bool     valid = false;
+        uint32_t cbp = 0;
+        uint32_t cpsm = 0;
+        uint32_t csm = 0;
+        uint32_t csa = 0;
+        int      entries = 0;
+        uint64_t sig = 0;
+        uint32_t h1 = 0;
+        uint32_t h2 = 0;
+        uint32_t rgba[256] = {};
+    };
+    ClutCacheEntry clut_cache_[kClutCacheSize]{};
 
     // Cached renderer state to avoid redundant virtual calls per draw
     bool render_state_valid_ = false;

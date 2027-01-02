@@ -66,6 +66,8 @@ struct PcmVoice {
     float volume = 1.0f;
     float pan = 0.0f;
     double pos = 0.0;
+    const int16_t* pcm_ptr = nullptr;
+    size_t pcm_len = 0;
     std::vector<int16_t> pcm;
 };
 
@@ -158,6 +160,8 @@ private:
     std::unordered_map<uint32_t, AdxStream> adx_streams_;
     std::vector<SeEntry> se_entries_;
     std::vector<uint8_t> se_msb_;
+    std::vector<std::vector<int16_t>> se_pcm_cache_;
+    std::vector<uint8_t> se_pcm_decoded_;
     std::vector<PcmVoice> voices_;
 
     // Ring buffer for streaming 48kHz stereo movie PCM (capacity: ~2 seconds = 96,000 stereo frames)

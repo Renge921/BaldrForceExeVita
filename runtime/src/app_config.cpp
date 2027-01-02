@@ -246,6 +246,24 @@ void AppUiController::set_weapon_chart_snapshot(const WeaponChartSnapshot& snap)
     disp_.overlay.chart_snapshot = snap;
 }
 
+void AppUiController::open_fc_list() {
+    disp_.overlay.fc_list_open = true;
+    disp_.overlay.fc_selected_id = global_force_crash_list_data().clamp_selection(
+        static_cast<ForceCrashTab>(disp_.overlay.fc_tab), disp_.overlay.fc_selected_id);
+    chart_repeat_dir_ = 0;
+    chart_repeat_frames_ = 0;
+}
+
+void AppUiController::close_fc_list() {
+    disp_.overlay.fc_list_open = false;
+    chart_repeat_dir_ = 0;
+    chart_repeat_frames_ = 0;
+}
+
+void AppUiController::set_fc_list_snapshot(const ForceCrashSnapshot& snap) {
+    disp_.overlay.fc_snapshot = snap;
+}
+
 void AppUiController::set_adv_scroll_y(float y) {
     disp_.adv_scroll_y = std::clamp(y, -1.0f, 1.0f);
 }
@@ -309,6 +327,10 @@ uint16_t AppUiController::process_pad_input(uint16_t raw_buttons) {
             jump_combo_suppress_r1_ = true;
             if (disp_.overlay.chart_open) {
                 close_weapon_chart();
+                disp_.overlay.open = false;
+                save_config();
+            } else if (disp_.overlay.fc_list_open) {
+                close_fc_list();
                 disp_.overlay.open = false;
                 save_config();
             } else {
@@ -389,6 +411,52 @@ uint16_t AppUiController::process_pad_input(uint16_t raw_buttons) {
         return 0;
     }
 
+    // 1c. While Force Crash list is open, consume all controller input for list navigation
+    if (disp_.overlay.fc_list_open) {
+        auto& fc = global_force_crash_list_data();
+        const auto tab = static_cast<ForceCrashTab>(disp_.overlay.fc_tab);
+
+        // Tab switching: L1 (prev) / R1 (next)
+        if (newly_pressed & PS2_BTN_L1) {
+            disp_.overlay.fc_tab = (disp_.overlay.fc_tab + 2) % 3;
+            disp_.overlay.fc_selected_id = fc.clamp_selection(
+                static_cast<ForceCrashTab>(disp_.overlay.fc_tab), disp_.overlay.fc_selected_id);
+        } else if (newly_pressed & PS2_BTN_R1) {
+            disp_.overlay.fc_tab = (disp_.overlay.fc_tab + 1) % 3;
+            disp_.overlay.fc_selected_id = fc.clamp_selection(
+                static_cast<ForceCrashTab>(disp_.overlay.fc_tab), disp_.overlay.fc_selected_id);
+        }
+
+        // D-Pad navigation with key-repeat (initial delay 18 frames, repeat every 4 frames)
+        const uint16_t dir_mask = raw_buttons & (PS2_BTN_UP | PS2_BTN_DOWN | PS2_BTN_LEFT | PS2_BTN_RIGHT);
+        uint16_t fire_dir = newly_pressed & (PS2_BTN_UP | PS2_BTN_DOWN | PS2_BTN_LEFT | PS2_BTN_RIGHT);
+        if (dir_mask != 0 && dir_mask == chart_repeat_dir_) {
+            ++chart_repeat_frames_;
+            if (chart_repeat_frames_ >= 18 && ((chart_repeat_frames_ - 18) % 4) == 0) {
+                fire_dir = dir_mask;
+            }
+        } else {
+            chart_repeat_dir_ = dir_mask;
+            chart_repeat_frames_ = 0;
+        }
+
+        if (fire_dir & PS2_BTN_UP) {
+            disp_.overlay.fc_selected_id = fc.navigate(tab, disp_.overlay.fc_selected_id, 0, -1);
+        } else if (fire_dir & PS2_BTN_DOWN) {
+            disp_.overlay.fc_selected_id = fc.navigate(tab, disp_.overlay.fc_selected_id, 0, 1);
+        } else if (fire_dir & PS2_BTN_LEFT) {
+            disp_.overlay.fc_selected_id = fc.navigate(tab, disp_.overlay.fc_selected_id, -1, 0);
+        } else if (fire_dir & PS2_BTN_RIGHT) {
+            disp_.overlay.fc_selected_id = fc.navigate(tab, disp_.overlay.fc_selected_id, 1, 0);
+        }
+
+        // Close list back to overlay settings menu on CROSS or START
+        if (newly_pressed & (PS2_BTN_CROSS | PS2_BTN_START)) {
+            close_fc_list();
+        }
+        return 0;
+    }
+
     // 2. While confirmation dialog is open, consume all controller input for OK / CANCEL selection
     if (disp_.overlay.confirm_open) {
         if (newly_pressed & (PS2_BTN_LEFT | PS2_BTN_RIGHT | PS2_BTN_UP | PS2_BTN_DOWN)) {
@@ -415,7 +483,7 @@ uint16_t AppUiController::process_pad_input(uint16_t raw_buttons) {
 
     // 2b. While overlay menu is open, consume all controller input for menu navigation
     if (disp_.overlay.open) {
-        constexpr int kMenuItems = 8;
+        constexpr int kMenuItems = 9;
         if (newly_pressed & PS2_BTN_UP) {
             disp_.overlay.cursor = (disp_.overlay.cursor + kMenuItems - 1) % kMenuItems;
         }
@@ -459,7 +527,12 @@ uint16_t AppUiController::process_pad_input(uint16_t raw_buttons) {
                         open_weapon_chart();
                     }
                     break;
-                case 7: // Close
+                case 7: // Force Crash List
+                    if (newly_pressed & PS2_BTN_CIRCLE) {
+                        open_fc_list();
+                    }
+                    break;
+                case 8: // Close
                     if (newly_pressed & PS2_BTN_CIRCLE) {
                         disp_.overlay.open = false;
                         save_config();

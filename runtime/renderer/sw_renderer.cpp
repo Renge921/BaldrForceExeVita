@@ -2,6 +2,7 @@
 #include "display_transform.h"
 #include "overlay_ui.h"
 #include "gotf_font.h"
+#include "force_crash_list.h"
 #include "weapon_chart.h"
 #include "png_writer.h"
 #include <algorithm>
@@ -85,6 +86,14 @@ public:
             if (disp_cfg_.overlay.chart_open) {
                 OverlayUiCanvas::render_weapon_chart(disp_cfg_.overlay, global_weapon_chart_data(),
                                                      global_gotf_font(), chart_rgba_);
+                upload_texture(kOverlayChartKey_, OverlayUiCanvas::kChartW, OverlayUiCanvas::kChartH, chart_rgba_.data());
+                float cx = (static_cast<float>(width_) - OverlayUiCanvas::kChartW) * 0.5f;
+                float cy = (static_cast<float>(height_) - OverlayUiCanvas::kChartH) * 0.5f;
+                draw_native_quad(cx, cy, cx + OverlayUiCanvas::kChartW, cy + OverlayUiCanvas::kChartH,
+                                 0.0f, 0.0f, 1.0f, 1.0f, kOverlayChartKey_, true);
+            } else if (disp_cfg_.overlay.fc_list_open) {
+                OverlayUiCanvas::render_force_crash_list(disp_cfg_.overlay, global_force_crash_list_data(),
+                                                         global_gotf_font(), chart_rgba_);
                 upload_texture(kOverlayChartKey_, OverlayUiCanvas::kChartW, OverlayUiCanvas::kChartH, chart_rgba_.data());
                 float cx = (static_cast<float>(width_) - OverlayUiCanvas::kChartW) * 0.5f;
                 float cy = (static_cast<float>(height_) - OverlayUiCanvas::kChartH) * 0.5f;

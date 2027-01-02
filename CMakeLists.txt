@@ -42,6 +42,7 @@ set(BFE_RUNTIME_SOURCES
     runtime/src/disc_fs.cpp
     runtime/src/app_config.cpp
     runtime/src/weapon_chart.cpp
+    runtime/src/force_crash_list.cpp
     runtime/src/adv_rewind.cpp
     runtime/src/adv_read_text.cpp
     runtime/src/recomp_runtime.cpp
@@ -93,6 +94,7 @@ if(VITA)
         SceTouch_stub
         SceAudio_stub
         ScePower_stub
+        SceRtc_stub
         SceAppMgr_stub
         SceCommonDialog_stub
         kubridge_stub

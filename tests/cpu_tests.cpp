@@ -14,8 +14,10 @@
 #include "renderer.h"
 #include "display_transform.h"
 #include "battle_bg_interp.h"
+#include "quad_interp.h"
 #include "overlay_ui.h"
 #include "gotf_font.h"
+#include "force_crash_list.h"
 #include "weapon_chart.h"
 #include "hle.h"
 #include "pss_player.h"
@@ -1305,10 +1307,29 @@ void test_app_config_and_ui_controller() {
     EXPECT_EQ(ui.process_pad_input(bfe::PS2_BTN_CROSS), 0u);
     EXPECT_EQ(ui.is_chart_open(), false);
     EXPECT_EQ(ui.is_menu_open(), true);
-    // Navigate down to item 7 (CLOSE MENU) and close with CIRCLE
+    // Navigate down to item 7 (FORCE CRASH LIST), open with CIRCLE, switch tab, move right, close with CROSS
     EXPECT_EQ(ui.process_pad_input(0), 0u);
     EXPECT_EQ(ui.process_pad_input(bfe::PS2_BTN_DOWN), 0u);
     EXPECT_EQ(ui.display_config().overlay.cursor, 7);
+    EXPECT_EQ(ui.process_pad_input(0), 0u);
+    EXPECT_EQ(ui.process_pad_input(bfe::PS2_BTN_CIRCLE), 0u);
+    EXPECT_EQ(ui.is_fc_list_open(), true);
+    EXPECT_EQ(ui.display_config().overlay.fc_tab, 0);
+    EXPECT_EQ(ui.display_config().overlay.fc_selected_id, 0);
+    EXPECT_EQ(ui.process_pad_input(0), 0u);
+    EXPECT_EQ(ui.process_pad_input(bfe::PS2_BTN_RIGHT), 0u);
+    EXPECT_EQ(ui.display_config().overlay.fc_selected_id, 1);
+    EXPECT_EQ(ui.process_pad_input(0), 0u);
+    EXPECT_EQ(ui.process_pad_input(bfe::PS2_BTN_R1), 0u);
+    EXPECT_EQ(ui.display_config().overlay.fc_tab, 1);
+    EXPECT_EQ(ui.process_pad_input(0), 0u);
+    EXPECT_EQ(ui.process_pad_input(bfe::PS2_BTN_CROSS), 0u);
+    EXPECT_EQ(ui.is_fc_list_open(), false);
+    EXPECT_EQ(ui.is_menu_open(), true);
+    // Navigate down to item 8 (CLOSE MENU) and close with CIRCLE
+    EXPECT_EQ(ui.process_pad_input(0), 0u);
+    EXPECT_EQ(ui.process_pad_input(bfe::PS2_BTN_DOWN), 0u);
+    EXPECT_EQ(ui.display_config().overlay.cursor, 8);
     EXPECT_EQ(ui.process_pad_input(0), 0u);
     EXPECT_EQ(ui.process_pad_input(bfe::PS2_BTN_CIRCLE), 0u);
     EXPECT_EQ(ui.is_menu_open(), false);
@@ -1903,6 +1924,7 @@ void test_battle_open_combat_centering() {
     ctx.mem = &mem;
 
     bfe::HleConfig cfg;
+    cfg.max_vsync = 0; // unlimited so hle_notify_vsync() does not exit(0) at default 10
     bfe::hle_init(cfg);
 
     // 1. Hook registration: 0x001a2210 is hooked; 0x001a0f28 is NOT hooked outside open-combat creation
@@ -1936,6 +1958,7 @@ void test_adv_logout_voice_message_centering() {
     ctx.mem = &mem;
 
     bfe::HleConfig cfg;
+    cfg.max_vsync = 0; // unlimited so hle_notify_vsync() does not exit(0) at default 10
     bfe::hle_init(cfg);
 
     // 1. Permanent hooks registered; temporary helper hooks are inactive outside draw/init
@@ -3862,6 +3885,598 @@ void test_audio_adxt_stop_and_destroy_frees_memory() {
     mixer.shutdown();
 }
 
+void test_quad_spatial_matcher_chapter_title() {
+    using bfe::QuadSpatialMatcher;
+    QuadSpatialMatcher matcher;
+
+    // 1. Simulate ADV chapter title CChapterHex grid: 72 columns x 13 rows = 936 identical-UV quads
+    constexpr uint64_t kHexTex = 0x1122334455667788ull;
+    constexpr uint8_t  kFlags  = 1u | 2u | 4u; // textured + modulate + blend
+    constexpr int kCols = 72;
+    constexpr int kRows = 13;
+    constexpr int kTotalHex = kCols * kRows; // 936 quads (1872 triangles)
+
+    matcher.clear();
+    matcher.reserve(kTotalHex);
+    for (int col = 0; col < kCols; ++col) {
+        float x = static_cast<float>(col * 9) * 1.5f;
+        float y_off = (col & 1) ? 13.0f : 0.0f;
+        for (int row = 0; row < kRows; ++row) {
+            float y = (static_cast<float>(row * 26) + y_off) * 1.214f;
+            uint32_t vtx_start = static_cast<uint32_t>((col * kRows + row) * 6);
+            matcher.add_prev(kHexTex, vtx_start, x, y, 13.5f, 31.5f,
+                             0.0f, 0.0f, 0.25f, 0.25f, kFlags);
+        }
+    }
+
+    size_t total_probes = 0;
+    for (int col = 0; col < kCols; ++col) {
+        float x = static_cast<float>(col * 9) * 1.5f;
+        float y_off = (col & 1) ? 13.0f : 0.0f;
+        for (int row = 0; row < kRows; ++row) {
+            float y = (static_cast<float>(row * 26) + y_off) * 1.214f;
+            uint32_t expected_vtx = static_cast<uint32_t>((col * kRows + row) * 6);
+            float d2 = -1.0f;
+            size_t probes = 0;
+            int idx = matcher.match_and_consume(kHexTex, kFlags, true,
+                                                x, y, 13.5f, 31.5f,
+                                                0.0f, 0.0f, 0.25f, 0.25f,
+                                                d2, &probes);
+            EXPECT_EQ(idx >= 0, true);
+            EXPECT_EQ(matcher.quads()[idx].vtx_start, expected_vtx);
+            EXPECT_EQ(d2 < 1e-4f, true);
+            total_probes += probes;
+        }
+    }
+    std::printf("    (936 identical-UV chapter hex quads: total_probes=%lu, avg=%.2f/quad)\n",
+                static_cast<unsigned long>(total_probes),
+                static_cast<double>(total_probes) / static_cast<double>(kTotalHex));
+    // Old single-bucket O(N^2) scan did ~876,000 probes for 936 identical-UV quads.
+    // 64x64px spatial hashing + early exit + O(1) unlink must stay well under 12,000 probes.
+    EXPECT_EQ(total_probes < 12000u, true);
+
+    // 2. Moving textured sprites crossing 64px cell boundaries + range cutoff (64px)
+    matcher.clear();
+    matcher.add_prev(0xAAA1ull, 100u, 63.0f, 63.0f, 32.0f, 32.0f, 0.0f, 0.0f, 1.0f, 1.0f, kFlags);
+    matcher.add_prev(0xAAA2ull, 200u, 10.0f, 10.0f, 32.0f, 32.0f, 0.0f, 0.0f, 1.0f, 1.0f, kFlags);
+    matcher.add_prev(0xAAA3ull, 300u, 10.0f, 100.0f, 32.0f, 32.0f, 0.0f, 0.0f, 1.0f, 1.0f, kFlags);
+
+    float d2 = 0.0f;
+    int m1 = matcher.match_and_consume(0xAAA1ull, kFlags, true, 65.0f, 65.0f, 32.0f, 32.0f,
+                                       0.0f, 0.0f, 1.0f, 1.0f, d2);
+    EXPECT_EQ(m1 >= 0, true);
+    EXPECT_EQ(matcher.quads()[m1].vtx_start, 100u);
+    EXPECT_EQ(std::fabs(d2 - 8.0f) < 1e-3f, true);
+
+    int m2 = matcher.match_and_consume(0xAAA2ull, kFlags, true, 70.0f, 10.0f, 32.0f, 32.0f,
+                                       0.0f, 0.0f, 1.0f, 1.0f, d2);
+    EXPECT_EQ(m2 >= 0, true);
+    EXPECT_EQ(matcher.quads()[m2].vtx_start, 200u);
+
+    int m3 = matcher.match_and_consume(0xAAA3ull, kFlags, true, 75.0f, 100.0f, 32.0f, 32.0f,
+                                       0.0f, 0.0f, 1.0f, 1.0f, d2);
+    EXPECT_EQ(m3, -1); // 65px > 64px max distance
+
+    // 3. Untextured fade quads: match within 1px across cell edge, reject > 1px move
+    constexpr uint8_t kUntexFlags = 4u; // textured=0, blend=1
+    matcher.clear();
+    matcher.add_prev(0ull, 400u, 63.8f, 63.8f, 640.0f, 448.0f, 0.0f, 0.0f, 0.0f, 0.0f, kUntexFlags);
+    matcher.add_prev(0ull, 500u, 200.0f, 200.0f, 100.0f, 40.0f, 0.0f, 0.0f, 0.0f, 0.0f, kUntexFlags);
+
+    int u1 = matcher.match_and_consume(0ull, kUntexFlags, false, 64.2f, 64.2f, 640.0f, 448.0f,
+                                       0.0f, 0.0f, 0.0f, 0.0f, d2);
+    EXPECT_EQ(u1 >= 0, true);
+    EXPECT_EQ(matcher.quads()[u1].vtx_start, 400u);
+
+    int u2 = matcher.match_and_consume(0ull, kUntexFlags, false, 202.0f, 200.0f, 100.0f, 40.0f,
+                                       0.0f, 0.0f, 0.0f, 0.0f, d2);
+    EXPECT_EQ(u2, -1);
+
+    // 4. 100 stacked identical quads at the same point: O(1) unlink consumes each in 1 probe
+    matcher.clear();
+    for (int i = 0; i < 100; ++i) {
+        matcher.add_prev(kHexTex, static_cast<uint32_t>(i * 6), 320.0f, 240.0f, 16.0f, 16.0f,
+                         0.0f, 0.0f, 0.5f, 0.5f, kFlags);
+    }
+    size_t stacked_probes = 0;
+    for (int i = 0; i < 100; ++i) {
+        size_t p = 0;
+        int idx = matcher.match_and_consume(kHexTex, kFlags, true, 320.0f, 240.0f, 16.0f, 16.0f,
+                                            0.0f, 0.0f, 0.5f, 0.5f, d2, &p);
+        EXPECT_EQ(idx >= 0, true);
+        stacked_probes += p;
+    }
+    EXPECT_EQ(stacked_probes, 100u);
+}
+
+void test_rtc_clock_and_mc_timestamps() {
+    namespace fs = std::filesystem;
+    std::string test_dir = "logs/rtc_mc_unit_test";
+    std::error_code ec;
+    fs::remove_all(test_dir, ec);
+
+    bfe::clear_hle_hooks();
+    bfe::HleConfig cfg{};
+    cfg.save_root = test_dir;
+    bfe::hle_init(cfg);
+
+    bfe::EeMemory mem;
+    bfe::CpuContext ctx;
+    ctx.reset();
+    ctx.mem = &mem;
+    ctx.set_u32(29, 0x01F00000u);
+
+    // 1. sceCdReadClock (0x001fc450) must return current local time in valid BCD (not fixed 2005/04/07 12:15:30)
+    std::time_t before = std::time(nullptr);
+    constexpr uint32_t kClkAddr = 0x00101000u;
+    ctx.set_u32(4, kClkAddr);
+    EXPECT_EQ(bfe::try_invoke_hle(ctx, 0x001fc450u), true);
+    EXPECT_EQ(ctx.s32(2), 1);
+    std::time_t after = std::time(nullptr);
+
+    auto from_bcd = [](uint8_t b) -> int {
+        if ((b & 0x0Fu) > 9u || ((b >> 4) & 0x0Fu) > 9u) return -1;
+        return static_cast<int>(((b >> 4) & 0x0Fu) * 10u + (b & 0x0Fu));
+    };
+
+    EXPECT_EQ(mem.read8(kClkAddr + 0), 0x00u); // stat = OK
+    int clk_sec   = from_bcd(mem.read8(kClkAddr + 1));
+    int clk_min   = from_bcd(mem.read8(kClkAddr + 2));
+    int clk_hour  = from_bcd(mem.read8(kClkAddr + 3));
+    int clk_day   = from_bcd(mem.read8(kClkAddr + 5));
+    int clk_month = from_bcd(mem.read8(kClkAddr + 6));
+    int clk_year2 = from_bcd(mem.read8(kClkAddr + 7));
+    EXPECT_EQ(clk_sec >= 0 && clk_sec <= 59, true);
+    EXPECT_EQ(clk_min >= 0 && clk_min <= 59, true);
+    EXPECT_EQ(clk_hour >= 0 && clk_hour <= 23, true);
+    EXPECT_EQ(clk_day >= 1 && clk_day <= 31, true);
+    EXPECT_EQ(clk_month >= 1 && clk_month <= 12, true);
+    EXPECT_EQ(clk_year2 >= 0 && clk_year2 <= 99, true);
+
+    std::tm lt_before{}, lt_after{};
+    localtime_r(&before, &lt_before);
+    localtime_r(&after, &lt_after);
+    // Reconstruct time_t from BCD fields using host century
+    std::tm lt_clk = lt_before;
+    lt_clk.tm_year  = ((lt_before.tm_year + 1900) / 100) * 100 + clk_year2 - 1900;
+    lt_clk.tm_mon   = clk_month - 1;
+    lt_clk.tm_mday  = clk_day;
+    lt_clk.tm_hour  = clk_hour;
+    lt_clk.tm_min   = clk_min;
+    lt_clk.tm_sec   = clk_sec;
+    lt_clk.tm_isdst = -1;
+    std::time_t clk_tt = std::mktime(&lt_clk);
+    EXPECT_EQ(clk_tt >= before - 2 && clk_tt <= after + 2, true);
+
+    // 2. GetOsdConfigParam (syscall 0x4B) must zero-initialize *param so garbage on stack cannot shift timezone
+    constexpr uint32_t kOsdAddr = 0x00101040u;
+    mem.write32(kOsdAddr, 0xDEADBEEFu);
+    ctx.set_u32(3, 0x4Bu);
+    ctx.set_u32(4, kOsdAddr);
+    bfe::handle_syscall(ctx, 0x002435d4u);
+    EXPECT_EQ(ctx.s32(2), 0);
+    EXPECT_EQ(mem.read32(kOsdAddr), 0u);
+
+    // 3. sceMcGetDir (0x001febc8) must populate _Create/_Modify from actual file timestamps
+    auto sync_res = [&]() -> int32_t {
+        ctx.set_u32(4, 0);
+        ctx.set_u32(5, 0x00100100u);
+        ctx.set_u32(6, 0x00100104u);
+        if (!bfe::try_invoke_hle(ctx, 0x001fe8b8u) || ctx.s32(2) != 1) return -999;
+        return static_cast<int32_t>(mem.read32(0x00100104u));
+    };
+
+    const char* dir_name = "/BISLPM-65904";
+    for (size_t i = 0; i <= std::strlen(dir_name); ++i) mem.write8(0x00100300u + i, dir_name[i]);
+    ctx.set_u32(4, 0); ctx.set_u32(5, 0); ctx.set_u32(6, 0x00100300u);
+    EXPECT_EQ(bfe::try_invoke_hle(ctx, 0x001fe3b8u), true);
+    EXPECT_EQ(sync_res(), 0);
+
+    std::time_t file_before = std::time(nullptr);
+    const char* file_name = "/BISLPM-65904/save01";
+    for (size_t i = 0; i <= std::strlen(file_name); ++i) mem.write8(0x00100340u + i, file_name[i]);
+    ctx.set_u32(4, 0); ctx.set_u32(5, 0); ctx.set_u32(6, 0x00100340u); ctx.set_u32(7, 0x202u);
+    EXPECT_EQ(bfe::try_invoke_hle(ctx, 0x001fe290u), true);
+    int32_t fd = sync_res();
+    EXPECT_EQ(fd > 0, true);
+    mem.write32(0x00100400u, 0x12345678u);
+    ctx.set_u32(4, static_cast<uint32_t>(fd)); ctx.set_u32(5, 0x00100400u); ctx.set_u32(6, 4u);
+    EXPECT_EQ(bfe::try_invoke_hle(ctx, 0x001fe740u), true);
+    EXPECT_EQ(sync_res(), 4);
+    ctx.set_u32(4, static_cast<uint32_t>(fd));
+    EXPECT_EQ(bfe::try_invoke_hle(ctx, 0x001fe3f0u), true);
+    EXPECT_EQ(sync_res(), 0);
+    std::time_t file_after = std::time(nullptr);
+
+    const char* pat = "/BISLPM-65904/save01";
+    for (size_t i = 0; i <= std::strlen(pat); ++i) mem.write8(0x00100380u + i, pat[i]);
+    ctx.set_u32(4, 0); ctx.set_u32(5, 0); ctx.set_u32(6, 0x00100380u); ctx.set_u32(7, 0);
+    ctx.set_u32(8, 4); ctx.set_u32(9, 0x00100500u);
+    EXPECT_EQ(bfe::try_invoke_hle(ctx, 0x001febc8u), true);
+    EXPECT_EQ(sync_res(), 1);
+    EXPECT_EQ(mem.read_cstr(0x00100500u + 0x20u, 32) == "save01", true);
+
+    std::tm lt_mc{};
+    lt_mc.tm_sec   = mem.read8(0x00100500u + 0x08u + 1);
+    lt_mc.tm_min   = mem.read8(0x00100500u + 0x08u + 2);
+    lt_mc.tm_hour  = mem.read8(0x00100500u + 0x08u + 3);
+    lt_mc.tm_mday  = mem.read8(0x00100500u + 0x08u + 4);
+    lt_mc.tm_mon   = static_cast<int>(mem.read8(0x00100500u + 0x08u + 5)) - 1;
+    lt_mc.tm_year  = static_cast<int>(mem.read16(0x00100500u + 0x08u + 6)) - 1900;
+    lt_mc.tm_isdst = -1;
+    std::time_t mc_tt = std::mktime(&lt_mc);
+    EXPECT_EQ(mc_tt >= file_before - 2 && mc_tt <= file_after + 2, true);
+
+    fs::remove_all(test_dir, ec);
+}
+
+void test_force_crash_list_and_overlay_ui() {
+    bfe::ForceCrashListData fc;
+
+    // 1. Tab filtering counts: ALL=21, MELEE=11 (0..10), SHOT=10 (11..20)
+    EXPECT_EQ(fc.tab_ids(bfe::ForceCrashTab::ALL).size(), 21u);
+    EXPECT_EQ(fc.tab_ids(bfe::ForceCrashTab::MELEE).size(), 11u);
+    EXPECT_EQ(fc.tab_ids(bfe::ForceCrashTab::SHOT).size(), 10u);
+
+    // 2. 2-column grid navigation (row-major: (0,1), (2,3), ..., (20))
+    EXPECT_EQ(fc.navigate(bfe::ForceCrashTab::ALL, 0, 1, 0), 1);
+    EXPECT_EQ(fc.navigate(bfe::ForceCrashTab::ALL, 1, -1, 0), 0);
+    EXPECT_EQ(fc.navigate(bfe::ForceCrashTab::ALL, 0, 0, 1), 2);
+    EXPECT_EQ(fc.navigate(bfe::ForceCrashTab::ALL, 0, 0, -1), 20);  // wrap to last row col 0
+    EXPECT_EQ(fc.navigate(bfe::ForceCrashTab::ALL, 20, 1, 0), 19);  // odd last row right -> prev row col 1
+    EXPECT_EQ(fc.navigate(bfe::ForceCrashTab::SHOT, 11, 1, 0), 12);
+    EXPECT_EQ(fc.clamp_selection(bfe::ForceCrashTab::SHOT, 0), 11);
+
+    // 3. Runtime snapshot reading from EE RAM (Owned / Developing / Available [save==2 & sys_unlock] / Locked)
+    bfe::EeMemory mem;
+    uint8_t* ram = mem.main_ram();
+    // Set dev_mgr pointer -> developing waza 192 + 3 (fc_id 3 = Mega Boost Upper)
+    const uint32_t kFakeMgr = 0x00500000u;
+    const int32_t  kDevWaza = bfe::kForceCrashWazaBase + 3;
+    std::memcpy(ram + bfe::kForceCrashDevMgrPtrAddr, &kFakeMgr, 4);
+    std::memcpy(ram + kFakeMgr + 10076u, &kDevWaza, 4);
+
+    // fc 0 (Cannon Breaker): Owned (raw_st = 5)
+    ram[bfe::kForceCrashStatusArrayAddr + 0u * 24u] = 5;
+    // fc 1 (T.K.O): Owned (raw_st = 5) + sys_unlocked
+    ram[bfe::kForceCrashStatusArrayAddr + 1u * 24u] = 5;
+    ram[bfe::kForceCrashSysUnlockAddr + 1u] = 1;
+    // fc 2 (Gekkashou): Available via current save (raw_st = 2)
+    ram[bfe::kForceCrashStatusArrayAddr + 2u * 24u] = 2;
+    // fc 3 (Mega Boost Upper): Developing (dev_mgr + 10076 == 195)
+    ram[bfe::kForceCrashStatusArrayAddr + 3u * 24u] = 2;
+    ram[bfe::kForceCrashSysUnlockAddr + 3u] = 1;
+    // fc 11 (Genocide Shotgun): Available via system save unlock flag alone (raw_st = 1, sys = 1)
+    ram[bfe::kForceCrashStatusArrayAddr + 11u * 24u] = 1;
+    ram[bfe::kForceCrashSysUnlockAddr + 11u] = 1;
+    // fc 12: Locked (raw_st = 1, sys = 0)
+    ram[bfe::kForceCrashStatusArrayAddr + 12u * 24u] = 1;
+
+    bfe::ForceCrashSnapshot snap;
+    fc.read_runtime_snapshot(&mem, snap);
+    EXPECT_EQ(snap.developing_id, 3);
+    EXPECT_EQ(snap.owned_count, 2);
+    EXPECT_EQ(snap.available_count, 2); // fc 2 and fc 11
+    EXPECT_EQ(snap.sys_unlocked_count, 4); // fc 0 (initial), fc 1, fc 3, fc 11
+    EXPECT_EQ(snap.status[0].state == bfe::ForceCrashState::Owned, true);
+    EXPECT_EQ(snap.status[1].state == bfe::ForceCrashState::Owned, true);
+    EXPECT_EQ(snap.status[2].state == bfe::ForceCrashState::Available, true);
+    EXPECT_EQ(snap.status[3].state == bfe::ForceCrashState::Developing, true);
+    EXPECT_EQ(snap.status[11].state == bfe::ForceCrashState::Available, true);
+    EXPECT_EQ(snap.status[11].sys_unlocked, true);
+    EXPECT_EQ(snap.status[12].state == bfe::ForceCrashState::Locked, true);
+
+    // 4. Real disc asset load & preview PNG render (when assets/disc is present)
+    if (std::filesystem::exists("assets/disc/GOTF.MRG") &&
+        std::filesystem::exists("assets/disc/SLPM_659.04")) {
+        bfe::DiscFs disc;
+        EXPECT_EQ(disc.mount("assets/disc"), true);
+        bfe::EeMemory real_mem;
+        uint32_t entry = 0;
+        EXPECT_EQ(real_mem.load_elf("assets/disc/SLPM_659.04", &entry), true);
+
+        bfe::GotfSmallFont font;
+        EXPECT_EQ(font.load(&disc, &real_mem), true);
+
+        bfe::ForceCrashListData real_fc;
+        EXPECT_EQ(real_fc.load_from_disc(&disc), true);
+        EXPECT_EQ(real_fc.is_loaded(), true);
+        EXPECT_EQ(real_fc.entry(0).is_shot, false);
+        EXPECT_EQ(real_fc.entry(10).is_shot, false);
+        EXPECT_EQ(real_fc.entry(11).is_shot, true);
+        EXPECT_EQ(real_fc.entry(20).is_shot, true);
+        EXPECT_EQ(real_fc.entry(0).heat, 130);
+
+        // Render preview PNG with mixed Owned/Developing/Available/Locked states
+        bfe::OverlayMenuState ov{};
+        ov.fc_list_open = true;
+        ov.fc_tab = static_cast<int>(bfe::ForceCrashTab::ALL);
+        ov.fc_selected_id = 5; // Imperial Final (90s nuclear reactor virus battle)
+        ov.fc_snapshot = snap;
+
+        std::vector<uint32_t> rgba;
+        bfe::OverlayUiCanvas::render_force_crash_list(ov, real_fc, font, rgba);
+        EXPECT_EQ(rgba.size(), static_cast<size_t>(bfe::OverlayUiCanvas::kChartW * bfe::OverlayUiCanvas::kChartH));
+        EXPECT_EQ(bfe::write_rgba8_png("logs/fc_list_preview.png",
+                                       bfe::OverlayUiCanvas::kChartW,
+                                       bfe::OverlayUiCanvas::kChartH,
+                                       reinterpret_cast<const uint8_t*>(rgba.data())), true);
+    }
+}
+
+void test_battle_multi_enemy_perf_optimizations() {
+    // 1. Verify native H3D draw-list push/pop (0x00254270 / 0x00254400),
+    //    DMA packet commit (0x001ef380), and vertex emit/flush (0x001f22f0 / 0x001f2010)
+    bfe::EeMemory mem;
+    bfe::CpuContext ctx;
+    ctx.reset();
+    ctx.mem = &mem;
+    bfe::HleConfig cfg{};
+    bfe::hle_init(cfg);
+
+    const uint32_t h3d_ctx  = 0x00400000u;
+    const uint32_t pkt_mgr  = h3d_ctx + 288u;
+    const uint32_t draw_lst = h3d_ctx + 13760u;
+    const uint32_t dma_buf0 = 0x00420000u;
+    const uint32_t lst_pool = 0x00440000u;
+    const uint32_t dma_obj  = 0x00450000u;
+    const uint32_t vtx_in   = 0x00451000u;
+
+    // Setup pkt_mgr: buf_idx=0, used_qwc=0, start_ptr=dma_buf0, base[0]=dma_buf0
+    mem.write32(pkt_mgr + 0u, 0u);
+    mem.write32(pkt_mgr + 8u, 0u);
+    mem.write32(pkt_mgr + 12u, dma_buf0);
+    mem.write32(pkt_mgr + 16u, dma_buf0);
+
+    // Setup draw_lst: node_sz=16, cur_alloc=lst_pool, end_alloc=lst_pool+4096, head=0, cnt=0
+    mem.write32(draw_lst + 4u, 16u);
+    mem.write32(draw_lst + 20u, lst_pool);
+    mem.write32(draw_lst + 24u, lst_pool + 4096u);
+    mem.write32(draw_lst + 28u, 0u);
+    mem.write32(draw_lst + 36u, 0u);
+
+    // Setup dma_obj for textured vertex emission
+    mem.write32(dma_obj + 32u, 1u);             // enabled
+    mem.write32(dma_obj + 36u, 0x3F800000u);    // z = 1.0f
+    mem.write8 (dma_obj + 40u, 1u);             // col_flag = 1 (MSCAL 0x14)
+    mem.write32(dma_obj + 44u, 0u);             // vtx_count = 0
+    mem.write32(dma_obj + 48u, 0u);             // mode
+    mem.write32(dma_obj + 52u, dma_buf0);       // pkt_start
+    mem.write32(dma_obj + 56u, dma_buf0 + 32u); // cur_ptr (after 2-qword header)
+    mem.write32(dma_obj + 112u, h3d_ctx);       // h3d_ctx
+
+    auto write_f = [&](uint32_t addr, float v) {
+        uint32_t u = 0; std::memcpy(&u, &v, 4); mem.write32(addr, u);
+    };
+    for (int i = 0; i < 4; ++i) {
+        write_f(vtx_in + 0u,  10.0f * static_cast<float>(i));
+        write_f(vtx_in + 4u,  20.0f * static_cast<float>(i));
+        write_f(vtx_in + 16u, 128.0f);
+        write_f(vtx_in + 20u, 64.0f);
+        write_f(vtx_in + 24u, 32.0f);
+        write_f(vtx_in + 28u, 128.0f);
+        write_f(vtx_in + 32u, 0.25f * static_cast<float>(i));
+        write_f(vtx_in + 36u, 0.50f);
+        ctx.set_u32(4, dma_obj);
+        ctx.set_u32(5, vtx_in);
+        EXPECT_EQ(bfe::try_invoke_hle(ctx, 0x001f22f0u), true);
+    }
+    EXPECT_EQ(mem.read32(dma_obj + 44u), 4u);
+    EXPECT_EQ(mem.read32(dma_obj + 48u), 20u);
+    EXPECT_EQ(mem.read32(dma_obj + 56u), dma_buf0 + 32u + 4u * 48u);
+
+    // Flush vertex packet -> commits DMA packet & pushes to draw_lst
+    ctx.set_u32(4, dma_obj);
+    EXPECT_EQ(bfe::try_invoke_hle(ctx, 0x001f2010u), true);
+    EXPECT_EQ(mem.read32(dma_obj + 32u), 0u);
+    EXPECT_EQ(mem.read32(dma_buf0 + 0u), 0x10000000u | 13u); // qwc = ((224)>>4)-1 = 13
+    EXPECT_EQ(mem.read32(dma_buf0 + 16u), 4u);               // vtx_count = 4
+    EXPECT_EQ(mem.read32(dma_buf0 + 224u + 12u), 0x14000014u); // MSCAL 0x14
+    EXPECT_EQ(mem.read32(dma_buf0 + 240u + 0u),  0x60000000u); // DMA RET
+    EXPECT_EQ(mem.read32(pkt_mgr + 8u), 16u);                  // 256 bytes = 16 qwords committed
+    EXPECT_EQ(mem.read32(draw_lst + 36u), 1u);                 // 1 item in draw list
+
+    // Push two more items and verify pop order (FIFO: oldest at head->next popped first)
+    ctx.set_u32(4, draw_lst); ctx.set_u32(5, 0xAAA0u); ctx.f[12].f = 1.0f;
+    EXPECT_EQ(bfe::try_invoke_hle(ctx, 0x00254270u), true);
+    ctx.set_u32(4, draw_lst); ctx.set_u32(5, 0xBBB0u); ctx.f[12].f = 2.0f;
+    EXPECT_EQ(bfe::try_invoke_hle(ctx, 0x00254270u), true);
+    EXPECT_EQ(mem.read32(draw_lst + 36u), 3u);
+
+    ctx.set_u32(4, draw_lst);
+    EXPECT_EQ(bfe::try_invoke_hle(ctx, 0x00254400u), true);
+    EXPECT_EQ(ctx.u32(2), dma_buf0);
+    ctx.set_u32(4, draw_lst);
+    EXPECT_EQ(bfe::try_invoke_hle(ctx, 0x00254400u), true);
+    EXPECT_EQ(ctx.u32(2), 0xAAA0u);
+    ctx.set_u32(4, draw_lst);
+    EXPECT_EQ(bfe::try_invoke_hle(ctx, 0x00254400u), true);
+    EXPECT_EQ(ctx.u32(2), 0xBBB0u);
+    EXPECT_EQ(mem.read32(draw_lst + 36u), 0u);
+
+    // 2. Verify AudioMixer SE PCM cache hits on repeated plays without corrupting output
+    bfe::AudioMixer mixer;
+    mixer.init(false);
+    // Synthesize minimal 1-entry SE.MSH (+8: count, +0x0C: {size, flags, offset, sample_rate})
+    std::vector<uint8_t> msh(32, 0);
+    uint32_t msh_cnt = 1u, msh_sz = 32u, msh_flags = 0u, msh_off = 0u, msh_rate = 22050u;
+    std::memcpy(msh.data() + 8,  &msh_cnt,  4);
+    std::memcpy(msh.data() + 12, &msh_sz,   4);
+    std::memcpy(msh.data() + 16, &msh_flags, 4);
+    std::memcpy(msh.data() + 20, &msh_off,  4);
+    std::memcpy(msh.data() + 24, &msh_rate, 4);
+    std::vector<uint8_t> msb(32, 0);
+    msb[0] = 0x10; msb[1] = 0x00;
+    for (int i = 2; i < 16; ++i) msb[i] = 0x35;
+    msb[16] = 0x00; msb[17] = 0x07; // EOS
+    EXPECT_EQ(mixer.load_se_bank_memory(msh, std::move(msb)), true);
+    mixer.play_se(0, 1.0f, 0.0f, 1, 22050);
+    std::vector<int16_t> out1(512, 0), out2(512, 0);
+    mixer.mix_frames(out1.data(), 256);
+    mixer.stop_se_voice(1);
+    // Second play hits SE PCM cache
+    mixer.play_se(0, 1.0f, 0.0f, 1, 22050);
+    mixer.mix_frames(out2.data(), 256);
+    EXPECT_EQ(out1 == out2, true);
+    bool any_nz = false;
+    for (int16_t s : out2) if (s != 0) { any_nz = true; break; }
+    EXPECT_EQ(any_nz, true);
+    mixer.shutdown();
+}
+
+struct RecordedFcGlowSprite {
+    int32_t tex_id = -1;
+    int32_t x = 0, y = 0;
+    uint32_t blend = 0;
+    int16_t u0 = 0, v0 = 0, u1 = 0, v1 = 0;
+    float a = 0.0f, r = 0.0f, g = 0.0f, b = 0.0f;
+};
+std::vector<RecordedFcGlowSprite> g_test_fc_glow_sprites;
+float g_test_fc_cur_a = 0.0f, g_test_fc_cur_r = 0.0f, g_test_fc_cur_g = 0.0f, g_test_fc_cur_b = 0.0f;
+int g_test_fc_reset_count = 0;
+int g_test_fc_scale_count = 0;
+
+void test_mock_set_color(bfe::CpuContext& ctx) {
+    g_test_fc_cur_a = ctx.f[12].f;
+    g_test_fc_cur_r = ctx.f[13].f;
+    g_test_fc_cur_g = ctx.f[14].f;
+    g_test_fc_cur_b = ctx.f[15].f;
+}
+void test_mock_reset_color(bfe::CpuContext&) {
+    ++g_test_fc_reset_count;
+}
+void test_mock_set_scale(bfe::CpuContext&) {
+    ++g_test_fc_scale_count;
+}
+void test_mock_draw_sprite(bfe::CpuContext& ctx) {
+    RecordedFcGlowSprite rec;
+    rec.tex_id = ctx.s32(4);
+    rec.x = ctx.s32(5);
+    rec.y = ctx.s32(6);
+    rec.blend = ctx.u32(9);
+    const uint32_t rect_ptr = ctx.u32(8);
+    if (ctx.mem && rect_ptr + 8u <= bfe::EeMemory::MAIN_RAM_SIZE) {
+        rec.u0 = static_cast<int16_t>(ctx.mem->read16(rect_ptr + 0u));
+        rec.v0 = static_cast<int16_t>(ctx.mem->read16(rect_ptr + 2u));
+        rec.u1 = static_cast<int16_t>(ctx.mem->read16(rect_ptr + 4u));
+        rec.v1 = static_cast<int16_t>(ctx.mem->read16(rect_ptr + 6u));
+    }
+    rec.a = g_test_fc_cur_a;
+    rec.r = g_test_fc_cur_r;
+    rec.g = g_test_fc_cur_g;
+    rec.b = g_test_fc_cur_b;
+    g_test_fc_glow_sprites.push_back(rec);
+}
+
+void test_battle_fc_gauge_full_glow() {
+    // 1. Pulse waveform bounds and periodicity (36-frame smooth pulse in [0.25, 1.0])
+    EXPECT_EQ(std::fabs(bfe::compute_fc_gauge_glow_pulse(0) - 0.25f) < 1e-4f, true);
+    EXPECT_EQ(std::fabs(bfe::compute_fc_gauge_glow_pulse(18) - 1.00f) < 1e-4f, true);
+    EXPECT_EQ(std::fabs(bfe::compute_fc_gauge_glow_pulse(36) - 0.25f) < 1e-4f, true);
+    for (uint64_t f = 0; f < 72; ++f) {
+        float p = bfe::compute_fc_gauge_glow_pulse(f);
+        EXPECT_EQ(p >= 0.249f && p <= 1.001f, true);
+    }
+
+    // 2. Guest memory readout & invalid pointer safety
+    bfe::EeMemory mem;
+    bfe::CpuContext ctx;
+    ctx.reset();
+    ctx.mem = &mem;
+    bfe::HleConfig cfg;
+    cfg.max_vsync = 0; // unlimited so hle_notify_vsync() does not exit(0) at default 10
+    bfe::hle_init(cfg);
+
+    // Gauge texture table entry: idx = 3 -> entry = 0x00285b08 + 3*44, tex_id = 42
+    mem.write32(0x0030fe78u, 3u);
+    mem.write16(0x00285b08u + 3u * 44u + 2u, static_cast<uint16_t>(42));
+    EXPECT_EQ(bfe::read_battle_gauge_tex_id(&mem), 42);
+
+    constexpr uint32_t kGaugeObj = 0x00400100u;
+    constexpr uint32_t kGdata    = 0x00400200u;
+    constexpr uint32_t kUnitObj  = 0x00400300u;
+    constexpr uint32_t kUdata    = 0x00400400u;
+    constexpr uint32_t kInitSp   = 0x01ff0000u;
+    mem.write32(kGaugeObj + 56u, kGdata);
+    mem.write32(kGdata + 0u, 4u);    // ally X
+    mem.write32(kGdata + 4u, 436u);  // slot 0 Y
+    mem.write32(kGdata + 40u, kUnitObj);
+    mem.write32(kUnitObj + 56u, kUdata);
+    mem.write16(kUdata + 58u, static_cast<uint16_t>(9999));
+
+    int32_t gx = 0, gy = 0;
+    int16_t fc_val = 0;
+    EXPECT_EQ(bfe::read_battle_gauge_fc_info(&mem, 0u, gx, gy, fc_val), false);
+    EXPECT_EQ(bfe::read_battle_gauge_fc_info(&mem, kGaugeObj, gx, gy, fc_val), true);
+    EXPECT_EQ(gx, 4);
+    EXPECT_EQ(gy, 436);
+    EXPECT_EQ(fc_val, 9999);
+
+    // 3. Hook invocation: no glow when FC < 10000; 5 shape-fitted additive sprites (4x 1px halo + 1x core) when FC == 10000
+    bfe::register_hle_hook(0x0010b6b8u, test_mock_set_color, "mock_set_color");
+    bfe::register_hle_hook(0x0010b780u, test_mock_reset_color, "mock_reset_color");
+    bfe::register_hle_hook(0x0010bfb0u, test_mock_set_scale, "mock_set_scale");
+    bfe::register_hle_hook(0x0011d078u, test_mock_draw_sprite, "mock_draw_sprite");
+
+    g_test_fc_glow_sprites.clear();
+    g_test_fc_reset_count = 0;
+    g_test_fc_scale_count = 0;
+    for (int i = 0; i < 18; ++i) bfe::hle_notify_vsync(0); // vsync_count == 18 -> peak pulse = 1.0
+    ctx.set_u32(29, kInitSp);
+    ctx.set_u32(4, kGaugeObj);
+    ctx.set_u64(31, 0x00123456ull);
+    EXPECT_EQ(bfe::try_invoke_hle(ctx, 0x0019fea0u), true);
+    EXPECT_EQ(g_test_fc_glow_sprites.size(), static_cast<size_t>(0));
+    EXPECT_EQ(g_test_fc_reset_count, 0);
+    EXPECT_EQ(ctx.u32(29), kInitSp);
+    EXPECT_EQ(ctx.u64(31), 0x00123456ull);
+
+    // Ally full FC (10000) at X=4, Y=436 -> FC sprite origin (173, 440), UV {244, 336, 255, 368}
+    mem.write16(kUdata + 58u, static_cast<uint16_t>(10000));
+    ctx.set_u32(29, kInitSp);
+    ctx.set_u32(4, kGaugeObj);
+    ctx.set_u64(31, 0x00123456ull);
+    EXPECT_EQ(bfe::try_invoke_hle(ctx, 0x0019fea0u), true);
+    EXPECT_EQ(g_test_fc_glow_sprites.size(), static_cast<size_t>(5));
+    EXPECT_EQ(g_test_fc_scale_count, 1);
+    EXPECT_EQ(g_test_fc_reset_count, 1);
+    EXPECT_EQ(ctx.u32(29), kInitSp);
+    EXPECT_EQ(ctx.u64(31), 0x00123456ull);
+    // 1px left halo
+    EXPECT_EQ(g_test_fc_glow_sprites[0].tex_id, 42);
+    EXPECT_EQ(g_test_fc_glow_sprites[0].x, 172);
+    EXPECT_EQ(g_test_fc_glow_sprites[0].y, 440);
+    EXPECT_EQ(g_test_fc_glow_sprites[0].u0, 244);
+    EXPECT_EQ(g_test_fc_glow_sprites[0].v0, 336);
+    EXPECT_EQ(g_test_fc_glow_sprites[0].u1, 255);
+    EXPECT_EQ(g_test_fc_glow_sprites[0].v1, 368);
+    EXPECT_EQ(g_test_fc_glow_sprites[0].blend, 1u);
+    EXPECT_EQ(g_test_fc_glow_sprites[0].a > 0.13f && g_test_fc_glow_sprites[0].a < 0.15f, true);
+    // Core sprite at exact FC bar position (173, 440)
+    EXPECT_EQ(g_test_fc_glow_sprites[4].x, 173);
+    EXPECT_EQ(g_test_fc_glow_sprites[4].y, 440);
+    EXPECT_EQ(g_test_fc_glow_sprites[4].blend, 1u);
+    EXPECT_EQ(g_test_fc_glow_sprites[4].a > 0.84f && g_test_fc_glow_sprites[4].a < 0.86f, true);
+
+    // Enemy full FC (10000) at widescreen right-aligned X=660, Y=392 -> FC sprite origin (829, 396)
+    g_test_fc_glow_sprites.clear();
+    mem.write32(kGdata + 0u, 660u);
+    mem.write32(kGdata + 4u, 392u);
+    for (int i = 0; i < 18; ++i) bfe::hle_notify_vsync(0); // vsync_count == 36 -> min pulse = 0.25
+    ctx.set_u32(29, kInitSp);
+    ctx.set_u32(4, kGaugeObj);
+    EXPECT_EQ(bfe::try_invoke_hle(ctx, 0x0019fea0u), true);
+    EXPECT_EQ(g_test_fc_glow_sprites.size(), static_cast<size_t>(5));
+    EXPECT_EQ(g_test_fc_glow_sprites[4].x, 829);
+    EXPECT_EQ(g_test_fc_glow_sprites[4].y, 396);
+    EXPECT_EQ(g_test_fc_glow_sprites[4].a > 0.21f && g_test_fc_glow_sprites[4].a < 0.22f, true);
+
+    bfe::register_hle_hook(0x0010b6b8u, nullptr, nullptr);
+    bfe::register_hle_hook(0x0010b780u, nullptr, nullptr);
+    bfe::register_hle_hook(0x0010bfb0u, nullptr, nullptr);
+    bfe::register_hle_hook(0x0011d078u, nullptr, nullptr);
+}
+
 } // namespace
 
 int main() {
@@ -3906,6 +4521,11 @@ int main() {
     run_test("adv_turbo_jump", test_adv_turbo_jump);
     run_test("event_battle_camera_clamp_widescreen", test_event_battle_camera_clamp_widescreen);
     run_test("audio_adxt_stop_and_destroy_frees_memory", test_audio_adxt_stop_and_destroy_frees_memory);
+    run_test("quad_spatial_matcher_chapter_title", test_quad_spatial_matcher_chapter_title);
+    run_test("rtc_clock_and_mc_timestamps", test_rtc_clock_and_mc_timestamps);
+    run_test("force_crash_list_and_overlay_ui", test_force_crash_list_and_overlay_ui);
+    run_test("battle_multi_enemy_perf_optimizations", test_battle_multi_enemy_perf_optimizations);
+    run_test("battle_fc_gauge_full_glow", test_battle_fc_gauge_full_glow);
     std::printf("Results: %d passed, %d failed\n", g_passed, g_failed);
     return (g_failed == 0) ? 0 : 1;
 }

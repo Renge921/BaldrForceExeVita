@@ -238,19 +238,19 @@ bool AdxStream::decode_next_sample(int16_t& out_l, int16_t& out_r) {
 // ============================================================================
 
 void AudioMixer::decode_vag_adpcm(const uint8_t* src, size_t src_bytes, std::vector<int16_t>& out_pcm) {
-    static constexpr double kCoef[5][2] = {
-        {  0.0,            0.0          },
-        {  60.0 / 64.0,    0.0          },
-        { 115.0 / 64.0,  -52.0 / 64.0   },
-        {  98.0 / 64.0,  -55.0 / 64.0   },
-        { 122.0 / 64.0,  -60.0 / 64.0   },
+    static constexpr float kCoef[5][2] = {
+        {  0.0f,           0.0f         },
+        {  60.0f / 64.0f,  0.0f         },
+        { 115.0f / 64.0f, -52.0f / 64.0f },
+        {  98.0f / 64.0f, -55.0f / 64.0f },
+        { 122.0f / 64.0f, -60.0f / 64.0f },
     };
 
     size_t n_blocks = src_bytes / 16u;
     out_pcm.clear();
     out_pcm.reserve(n_blocks * 28u);
 
-    double s1 = 0.0, s2 = 0.0;
+    float s1 = 0.0f, s2 = 0.0f;
     for (size_t b = 0; b < n_blocks; ++b) {
         const uint8_t* blk = src + b * 16u;
         uint8_t shift_pred = blk[0];
@@ -261,6 +261,9 @@ void AudioMixer::decode_vag_adpcm(const uint8_t* src, size_t src_bytes, std::vec
         if (shift > 12) shift = 9;
         int pred = (shift_pred >> 4) & 0x0F;
         if (pred > 4) pred = 0;
+        const float c0 = kCoef[pred][0];
+        const float c1 = kCoef[pred][1];
+        const float inv_shift = 1.0f / static_cast<float>(1 << shift);
 
         for (int i = 0; i < 14; ++i) {
             uint8_t byte = blk[2 + i];
@@ -268,11 +271,10 @@ void AudioMixer::decode_vag_adpcm(const uint8_t* src, size_t src_bytes, std::vec
             for (int k = 0; k < 2; ++k) {
                 int32_t d = nibs[k];
                 if (d >= 8) d -= 16;
-                double sample = static_cast<double>(d << 12) / static_cast<double>(1 << shift);
-                sample += s1 * kCoef[pred][0] + s2 * kCoef[pred][1];
+                float sample = static_cast<float>(d << 12) * inv_shift + s1 * c0 + s2 * c1;
                 s2 = s1;
                 s1 = sample;
-                out_pcm.push_back(clamp16(static_cast<int32_t>(std::lrint(sample))));
+                out_pcm.push_back(clamp16(static_cast<int32_t>(std::lrintf(sample))));
             }
         }
         if (flags == 1) break; // Loop end / one-shot end
@@ -433,11 +435,14 @@ void AudioMixer::mix_frames(int16_t* out_interleaved, size_t num_frames) {
 
     // 2. Mix active SE / Voice PCM channels
     for (auto& v : voices_) {
-        if (!v.active || v.pcm.empty()) continue;
+        if (!v.active) continue;
+        const int16_t* pcm_data = v.pcm_ptr ? v.pcm_ptr : v.pcm.data();
+        const size_t   pcm_size = v.pcm_ptr ? v.pcm_len : v.pcm.size();
+        if (!pcm_data || pcm_size == 0) continue;
         double step = static_cast<double>(v.sample_rate) / static_cast<double>(OUTPUT_RATE);
         float gl = v.volume * std::clamp(1.0f - std::max(0.0f, v.pan), 0.0f, 1.0f);
         float gr = v.volume * std::clamp(1.0f + std::min(0.0f, v.pan), 0.0f, 1.0f);
-        size_t total_frames = v.pcm.size() / static_cast<size_t>(v.channels);
+        size_t total_frames = pcm_size / static_cast<size_t>(v.channels);
 
         for (size_t i = 0; i < num_frames; ++i) {
             size_t idx = static_cast<size_t>(v.pos);
@@ -445,8 +450,8 @@ void AudioMixer::mix_frames(int16_t* out_interleaved, size_t num_frames) {
                 v.active = false;
                 break;
             }
-            int16_t sl = (v.channels == 2) ? v.pcm[idx * 2] : v.pcm[idx];
-            int16_t sr = (v.channels == 2) ? v.pcm[idx * 2 + 1] : sl;
+            int16_t sl = (v.channels == 2) ? pcm_data[idx * 2] : pcm_data[idx];
+            int16_t sr = (v.channels == 2) ? pcm_data[idx * 2 + 1] : sl;
             acc[i * 2 + 0] += static_cast<int32_t>(static_cast<float>(sl) * gl);
             acc[i * 2 + 1] += static_cast<int32_t>(static_cast<float>(sr) * gr);
             v.pos += step;
@@ -751,8 +756,16 @@ bool AudioMixer::load_se_bank_memory(const std::vector<uint8_t>& msh, std::vecto
     }
 
     std::lock_guard<std::mutex> lock(mtx_);
+    for (auto& v : voices_) {
+        v.active = false;
+        v.pcm_ptr = nullptr;
+        v.pcm_len = 0;
+    }
     se_entries_ = std::move(entries);
     se_msb_ = std::move(msb);
+    se_pcm_cache_.clear();
+    se_pcm_cache_.resize(se_entries_.size());
+    se_pcm_decoded_.assign(se_entries_.size(), 0u);
     std::printf("[AUDIO] Loaded SE bank: %lu VAG entries (%lu bytes MSB)\n",
                 static_cast<unsigned long>(se_entries_.size()),
                 static_cast<unsigned long>(se_msb_.size()));
@@ -761,15 +774,58 @@ bool AudioMixer::load_se_bank_memory(const std::vector<uint8_t>& msh, std::vecto
 
 void AudioMixer::play_se(int se_id, float volume, float pan, int voice_id, int sample_rate_override) {
     uint32_t off = 0, sz = 0, rate = 22050;
+    bool need_decode = false;
     {
         std::lock_guard<std::mutex> lock(mtx_);
         if (se_id < 0 || static_cast<size_t>(se_id) >= se_entries_.size()) return;
         const auto& e = se_entries_[static_cast<size_t>(se_id)];
         if (e.offset + e.size > se_msb_.size() || e.size < 16) return;
         off = e.offset; sz = e.size; rate = e.sample_rate;
+        need_decode = (se_pcm_decoded_[static_cast<size_t>(se_id)] == 0u);
     }
+
+    std::vector<int16_t> decoded;
+    if (need_decode) {
+        decode_vag_adpcm(se_msb_.data() + off, sz, decoded);
+    }
+
     int use_rate = (sample_rate_override > 0) ? sample_rate_override : static_cast<int>(rate);
-    play_vag_buffer(se_msb_.data() + off, sz, use_rate, volume, pan, false, voice_id);
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (se_id < 0 || static_cast<size_t>(se_id) >= se_pcm_cache_.size()) return;
+    if (need_decode && se_pcm_decoded_[static_cast<size_t>(se_id)] == 0u) {
+        se_pcm_cache_[static_cast<size_t>(se_id)] = std::move(decoded);
+        se_pcm_decoded_[static_cast<size_t>(se_id)] = 1u;
+    }
+    const auto& cached = se_pcm_cache_[static_cast<size_t>(se_id)];
+    if (cached.empty()) return;
+
+    PcmVoice* slot = nullptr;
+    if (voice_id >= 0) {
+        for (auto& v : voices_) {
+            if (!v.is_voice_stream && v.voice_id == voice_id) {
+                slot = &v;
+                break;
+            }
+        }
+    }
+    if (!slot) {
+        for (auto& v : voices_) {
+            if (!v.active) { slot = &v; break; }
+        }
+    }
+    if (!slot) slot = &voices_[0];
+    slot->active = true;
+    slot->is_voice_stream = false;
+    slot->voice_id = voice_id;
+    slot->channels = 1;
+    slot->sample_rate = (use_rate > 0) ? use_rate : 22050;
+    slot->volume = std::clamp(volume, 0.0f, 1.0f);
+    slot->pan = std::clamp(pan, -1.0f, 1.0f);
+    slot->pos = 0.0;
+    slot->pcm_ptr = cached.data();
+    slot->pcm_len = cached.size();
+    slot->pcm.clear();
+    ++stats_.se_plays;
 }
 
 void AudioMixer::play_vag_buffer(const uint8_t* vag_data, size_t vag_size, int sample_rate,
@@ -803,6 +859,8 @@ void AudioMixer::play_vag_buffer(const uint8_t* vag_data, size_t vag_size, int s
     slot->volume = std::clamp(volume, 0.0f, 1.0f);
     slot->pan = std::clamp(pan, -1.0f, 1.0f);
     slot->pos = 0.0;
+    slot->pcm_ptr = nullptr;
+    slot->pcm_len = 0;
     slot->pcm = std::move(pcm);
 
     if (is_voice) ++stats_.voice_plays;
@@ -844,6 +902,8 @@ void AudioMixer::play_voice_pcm(std::vector<int16_t>&& pcm, int channels, int sa
     slot->volume = std::clamp(volume, 0.0f, 1.0f);
     slot->pan = 0.0f;
     slot->pos = 0.0;
+    slot->pcm_ptr = nullptr;
+    slot->pcm_len = 0;
     slot->pcm = std::move(pcm);
     ++stats_.voice_plays;
 }

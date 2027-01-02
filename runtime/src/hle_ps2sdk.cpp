@@ -1,6 +1,7 @@
 #include "hle.h"
 #include "app_config.h"
 #include "weapon_chart.h"
+#include "force_crash_list.h"
 #include "adv_rewind.h"
 #include "adv_read_text.h"
 #include "disc_fs.h"
@@ -15,12 +16,17 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <unordered_map>
+#if defined(__vita__)
+#include <psp2/rtc.h>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -263,14 +269,49 @@ void hle_sceCdReadClock(CpuContext& ctx) {
     ++g_hle_stats.hle_call_count;
     uint32_t p = ctx.u32(4);
     if (p != 0) {
-        ctx.mem->write8(p + 0, 0x00); // stat
-        ctx.mem->write8(p + 1, 0x30); // second (BCD)
-        ctx.mem->write8(p + 2, 0x15); // minute
-        ctx.mem->write8(p + 3, 0x12); // hour
+        int year = 2005, month = 4, day = 7, hour = 12, minute = 0, second = 0;
+#if defined(__vita__)
+        SceDateTime dt{};
+        if (sceRtcGetCurrentClockLocalTime(&dt) >= 0) {
+            year   = static_cast<int>(dt.year);
+            month  = static_cast<int>(dt.month);
+            day    = static_cast<int>(dt.day);
+            hour   = static_cast<int>(dt.hour);
+            minute = static_cast<int>(dt.minute);
+            second = static_cast<int>(dt.second);
+        }
+#else
+        std::time_t now = std::time(nullptr);
+        std::tm lt{};
+#if defined(_WIN32)
+        if (localtime_s(&lt, &now) == 0) {
+#else
+        if (localtime_r(&now, &lt) != nullptr) {
+#endif
+            year   = lt.tm_year + 1900;
+            month  = lt.tm_mon + 1;
+            day    = lt.tm_mday;
+            hour   = lt.tm_hour;
+            minute = lt.tm_min;
+            second = lt.tm_sec;
+        }
+#endif
+        auto to_bcd = [](int v, int lo, int hi) -> uint8_t {
+            if (v < lo) v = lo;
+            if (v > hi) v = hi;
+            return static_cast<uint8_t>(((v / 10) << 4) | (v % 10));
+        };
+        int year2 = year % 100;
+        if (year2 < 0) year2 += 100;
+
+        ctx.mem->write8(p + 0, 0x00); // stat (0 = OK)
+        ctx.mem->write8(p + 1, to_bcd(second, 0, 59));
+        ctx.mem->write8(p + 2, to_bcd(minute, 0, 59));
+        ctx.mem->write8(p + 3, to_bcd(hour,   0, 23));
         ctx.mem->write8(p + 4, 0x00); // pad
-        ctx.mem->write8(p + 5, 0x07); // day
-        ctx.mem->write8(p + 6, 0x04); // month
-        ctx.mem->write8(p + 7, 0x05); // year (2005)
+        ctx.mem->write8(p + 5, to_bcd(day,    1, 31));
+        ctx.mem->write8(p + 6, to_bcd(month,  1, 12));
+        ctx.mem->write8(p + 7, to_bcd(year2,  0, 99));
     }
     ctx.set_s32(2, 1);
 }
@@ -1402,31 +1443,302 @@ void hle_adv_transition_draw(CpuContext& ctx) {
 }
 
 // Propagate the character-stand Z tag (>= 128.0f) from H3D render-queue vertices (verts[0].z)
+// Propagate the character-stand Z tag (>= 128.0f) from H3D render-queue vertices (verts[0].z)
 // through func_001042a0 / func_00104aa8 into func_001f22f0's DMA vertex packet.
+bool     g_emit_vtx_z_tag_active = false;
 uint32_t g_emit_vtx_z_tag_bits = 0x43800000u; // 256.0f (stand) or 512.0f (battle BG)
 bool     g_battle_cam_valid = false;
 int32_t  g_battle_cam_x = 0;
 int32_t  g_battle_cam_y = 0;
 
-// func_001f22f0 reads pos[2] from dma_obj+36 (ctx.u32(4)+36), NOT from vtx_ptr+8,
-// so we temporarily set dma_obj+36 = g_emit_vtx_z_tag_bits while func_001f22f0 writes the DMA vertex.
-void hle_h3d_emit_vtx(CpuContext& ctx) {
-    uint32_t dma_obj = ctx.u32(4); // a0 = H3D DMA builder object; +36 = float z written to pos[2]
-    uint32_t saved_z_bits = 0u;
-    bool patched = false;
-    if (ctx.mem && dma_obj >= 0x00001000u && dma_obj + 40u <= EeMemory::MAIN_RAM_SIZE) {
-        saved_z_bits = ctx.mem->read32(dma_obj + 36u);
-        ctx.mem->write32(dma_obj + 36u, g_emit_vtx_z_tag_bits);
-        patched = true;
+static inline uint32_t h3d_float_to_u32(float f) {
+    if (!(f > 0.0f)) return 0u;
+    if (f >= 4294967296.0f) return 0xFFFFFFFFu;
+    return static_cast<uint32_t>(f);
+}
+
+static inline float h3d_read_f32(const uint8_t* __restrict ram, const EeMemory* mem, uint32_t addr) {
+    uint32_t u = ee_r32(ram, mem, addr);
+    float f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+// Native C++ HLE for H3D DMA packet allocator commit: func_001ef380(pkt_mgr, end_ptr)
+static inline bool h3d_pkt_commit_fast(uint8_t* __restrict ram, EeMemory* mem,
+                                       uint32_t pkt_mgr, uint32_t end_ptr, uint32_t& out_addr) {
+    const uint32_t start_ptr = ee_r32(ram, mem, pkt_mgr + 12u);
+    const uint32_t qwc       = (end_ptr - start_ptr) >> 4;
+    const uint32_t used      = ee_r32(ram, mem, pkt_mgr + 8u);
+    const uint32_t next_used = used + qwc;
+    if (__builtin_expect(static_cast<int32_t>(0x0003087Fu) < static_cast<int32_t>(next_used), 0)) {
+        return false; // Fall back to original error/printf/exit handler
+    }
+    ee_w32(ram, mem, pkt_mgr + 8u, next_used);
+    const uint32_t buf_idx = ee_r32(ram, mem, pkt_mgr);
+    const uint32_t base    = ee_r32(ram, mem, pkt_mgr + 16u + (buf_idx << 2));
+    out_addr = base + (used << 4);
+    return true;
+}
+
+static void hle_h3d_pkt_commit(CpuContext& ctx) {
+    EeMemory* const mem = ctx.mem;
+    uint8_t* const __restrict ram = mem->main_ram();
+    uint32_t res = 0;
+    if (__builtin_expect(h3d_pkt_commit_fast(ram, mem, ctx.u32(4), ctx.u32(5), res), 1)) {
+        ctx.set_u32(2, res);
+        return;
     }
     static RecompFunc s_orig = nullptr;
-    if (!s_orig) s_orig = lookup_recomp_func(0x001f22f0u);
-    register_hle_hook(0x001f22f0u, nullptr, "h3d_emit_vtx");
+    if (!s_orig) s_orig = lookup_recomp_func(0x001ef380u);
+    register_hle_hook(0x001ef380u, nullptr, "h3d_pkt_commit");
     if (s_orig) s_orig(ctx);
-    register_hle_hook(0x001f22f0u, hle_h3d_emit_vtx, "h3d_emit_vtx");
-    if (patched && ctx.mem) {
-        ctx.mem->write32(dma_obj + 36u, saved_z_bits);
+    register_hle_hook(0x001ef380u, hle_h3d_pkt_commit, "h3d_pkt_commit");
+}
+
+// Native C++ HLE for H3D circular doubly-linked draw list push: func_00254270(list, item, float_key)
+static inline bool h3d_list_push_fast(uint8_t* __restrict ram, EeMemory* mem,
+                                      uint32_t list, uint32_t item, uint32_t key_bits) {
+    const uint32_t node_sz    = ee_r32(ram, mem, list + 4u);
+    const uint32_t cur_alloc  = ee_r32(ram, mem, list + 20u);
+    const uint32_t end_alloc  = ee_r32(ram, mem, list + 24u);
+    const uint32_t aligned_sz = (node_sz + 15u) & (0u - node_sz);
+    const uint32_t next_alloc = cur_alloc + aligned_sz;
+    if (__builtin_expect(end_alloc < next_alloc, 0)) {
+        return false; // Fall back to original pool-exhausted printf path
     }
+    ee_w32(ram, mem, list + 20u, next_alloc);
+    const uint32_t node = cur_alloc;
+    const uint32_t cnt  = ee_r32(ram, mem, list + 36u);
+    ee_w32(ram, mem, node + 0u, item);
+    ee_w32(ram, mem, node + 4u, key_bits);
+    if (cnt == 0u) {
+        ee_w32(ram, mem, list + 28u, node);
+        ee_w32(ram, mem, node + 8u, node);
+        ee_w32(ram, mem, node + 12u, node);
+        ee_w32(ram, mem, list + 36u, 1u);
+    } else if (cnt == 1u) {
+        const uint32_t head = ee_r32(ram, mem, list + 28u);
+        ee_w32(ram, mem, node + 8u, head);
+        ee_w32(ram, mem, node + 12u, head);
+        ee_w32(ram, mem, head + 8u, node);
+        ee_w32(ram, mem, head + 12u, node);
+        ee_w32(ram, mem, list + 28u, node);
+        ee_w32(ram, mem, list + 36u, 2u);
+    } else {
+        const uint32_t head = ee_r32(ram, mem, list + 28u);
+        const uint32_t tail = ee_r32(ram, mem, head + 12u);
+        ee_w32(ram, mem, node + 8u, head);
+        ee_w32(ram, mem, node + 12u, tail);
+        ee_w32(ram, mem, tail + 8u, node);
+        ee_w32(ram, mem, head + 12u, node);
+        ee_w32(ram, mem, list + 28u, node);
+        ee_w32(ram, mem, list + 36u, cnt + 1u);
+    }
+    return true;
+}
+
+static void hle_h3d_list_push(CpuContext& ctx) {
+    EeMemory* const mem = ctx.mem;
+    uint8_t* const __restrict ram = mem->main_ram();
+    if (__builtin_expect(h3d_list_push_fast(ram, mem, ctx.u32(4), ctx.u32(5), ctx.f[12].u), 1)) {
+        return;
+    }
+    static RecompFunc s_orig = nullptr;
+    if (!s_orig) s_orig = lookup_recomp_func(0x00254270u);
+    register_hle_hook(0x00254270u, nullptr, "h3d_list_push");
+    if (s_orig) s_orig(ctx);
+    register_hle_hook(0x00254270u, hle_h3d_list_push, "h3d_list_push");
+}
+
+// Native C++ HLE for H3D circular doubly-linked draw list pop: func_00254400(list)
+static void hle_h3d_list_pop(CpuContext& ctx) {
+    EeMemory* const mem = ctx.mem;
+    uint8_t* const __restrict ram = mem->main_ram();
+    const uint32_t list = ctx.u32(4);
+    const uint32_t cnt  = ee_r32(ram, mem, list + 36u);
+    if (cnt == 0u) {
+        ctx.set_u64(2, 0ull);
+        return;
+    }
+    const uint32_t head = ee_r32(ram, mem, list + 28u);
+    if (cnt == 1u) {
+        ctx.set_u32(2, ee_r32(ram, mem, head));
+        ee_w32(ram, mem, list + 36u, 0u);
+        ee_w32(ram, mem, list + 28u, 0u);
+        return;
+    }
+    const uint32_t tail      = ee_r32(ram, mem, head + 12u);
+    const uint32_t tail_prev = ee_r32(ram, mem, tail + 8u);
+    const uint32_t tail_next = ee_r32(ram, mem, tail + 12u);
+    ctx.set_u32(2, ee_r32(ram, mem, tail));
+    ee_w32(ram, mem, tail_next + 8u, tail_prev);
+    ee_w32(ram, mem, tail_prev + 12u, tail_next);
+    ee_w32(ram, mem, list + 36u, cnt - 1u);
+}
+
+// Native C++ HLE for H3D DMA vertex emission:
+//   func_001f22f0 (textured: 48B/vtx, max 64 vtx/chunk, mode=20, mscal=0x14/0x16)
+//   func_001f2130 (untextured: 32B/vtx, max 96 vtx/chunk, mode=24, mscal=0x18/0x1A)
+// Eliminates 4x __fixunssfsi calls per vertex and supports zero-overhead Z-tag injection.
+template <bool HasUv>
+static void hle_h3d_emit_vtx_impl(CpuContext& ctx) {
+    EeMemory* const mem = ctx.mem;
+    uint8_t* const __restrict ram = mem->main_ram();
+    const uint32_t dma_obj = ctx.u32(4);
+    const uint32_t vtx     = ctx.u32(5);
+    if (__builtin_expect(ee_r32(ram, mem, dma_obj + 32u) == 0u, 0)) return;
+
+    constexpr uint32_t kMaxVerts    = HasUv ? 64u : 96u;
+    constexpr uint32_t kModeVal     = HasUv ? 20u : 24u;
+    constexpr uint32_t kMscalCol    = HasUv ? 0x14000014u : 0x14000018u;
+    constexpr uint32_t kMscalNoCol  = HasUv ? 0x14000016u : 0x1400001Au;
+
+    uint32_t vtx_cnt = ee_r32(ram, mem, dma_obj + 44u);
+    ee_w32(ram, mem, dma_obj + 48u, kModeVal);
+    uint32_t cur = ee_r32(ram, mem, dma_obj + 56u);
+    const uint32_t z_bits = g_emit_vtx_z_tag_active ? g_emit_vtx_z_tag_bits
+                                                    : ee_r32(ram, mem, dma_obj + 36u);
+
+    auto emit_one = [&](uint32_t src_vtx) {
+        if (__builtin_expect(((cur & 0xCE000000u) == 0u) && ((src_vtx & 0xCE000000u) == 0u), 1)) {
+            uint8_t* const dst = ram + (cur & 0x01FFFFFFu);
+            const uint8_t* const src = ram + (src_vtx & 0x01FFFFFFu);
+            uint32_t pos_qw[4] = { 0u, 0u, z_bits, 0u };
+            std::memcpy(&pos_qw[0], src + 0u, 8u);
+            std::memcpy(dst, pos_qw, 16u);
+            size_t col_off = 16u;
+            if constexpr (HasUv) {
+                uint32_t uv_qw[4] = { 0u, 0u, 0u, 0u };
+                std::memcpy(&uv_qw[0], src + 32u, 8u);
+                std::memcpy(dst + 16u, uv_qw, 16u);
+                col_off = 32u;
+            }
+            float rgba_f[4];
+            std::memcpy(rgba_f, src + 16u, 16u);
+            uint32_t col_qw[4] = {
+                h3d_float_to_u32(rgba_f[0]),
+                h3d_float_to_u32(rgba_f[1]),
+                h3d_float_to_u32(rgba_f[2]),
+                h3d_float_to_u32(rgba_f[3])
+            };
+            std::memcpy(dst + col_off, col_qw, 16u);
+            cur += static_cast<uint32_t>(col_off + 16u);
+            return;
+        }
+        ee_w32(ram, mem, cur + 0u,  ee_r32(ram, mem, src_vtx + 0u));
+        ee_w32(ram, mem, cur + 4u,  ee_r32(ram, mem, src_vtx + 4u));
+        ee_w32(ram, mem, cur + 8u,  z_bits);
+        ee_w32(ram, mem, cur + 12u, 0u);
+        cur += 16u;
+        if constexpr (HasUv) {
+            ee_w32(ram, mem, cur + 0u,  ee_r32(ram, mem, src_vtx + 32u));
+            ee_w32(ram, mem, cur + 4u,  ee_r32(ram, mem, src_vtx + 36u));
+            ee_w32(ram, mem, cur + 8u,  0u);
+            ee_w32(ram, mem, cur + 12u, 0u);
+            cur += 16u;
+        }
+        ee_w32(ram, mem, cur + 0u,  h3d_float_to_u32(h3d_read_f32(ram, mem, src_vtx + 16u)));
+        ee_w32(ram, mem, cur + 4u,  h3d_float_to_u32(h3d_read_f32(ram, mem, src_vtx + 20u)));
+        ee_w32(ram, mem, cur + 8u,  h3d_float_to_u32(h3d_read_f32(ram, mem, src_vtx + 24u)));
+        ee_w32(ram, mem, cur + 12u, h3d_float_to_u32(h3d_read_f32(ram, mem, src_vtx + 28u)));
+        cur += 16u;
+    };
+
+    if (__builtin_expect(vtx_cnt >= kMaxVerts, 0)) {
+        const uint32_t pkt_start = ee_r32(ram, mem, dma_obj + 52u);
+        const uint32_t qwc = ((cur - pkt_start) >> 4) - 1u;
+        ee_w32(ram, mem, pkt_start + 0u,  0x10000000u | qwc);
+        ee_w32(ram, mem, pkt_start + 4u,  0u);
+        ee_w32(ram, mem, pkt_start + 8u,  0x01000101u);
+        ee_w32(ram, mem, pkt_start + 12u, 0x6c008000u | (qwc << 16));
+        ee_w32(ram, mem, pkt_start + 16u, vtx_cnt);
+        ee_w32(ram, mem, pkt_start + 20u, 0u);
+        ee_w32(ram, mem, pkt_start + 24u, 0u);
+        ee_w32(ram, mem, pkt_start + 28u, 0u);
+
+        const uint8_t col_flag = ee_r8(ram, mem, dma_obj + 40u);
+        ee_w32(ram, mem, cur + 0u,  0x10000000u);
+        ee_w32(ram, mem, cur + 4u,  0u);
+        ee_w32(ram, mem, cur + 8u,  0u);
+        ee_w32(ram, mem, cur + 12u, col_flag ? kMscalCol : kMscalNoCol);
+        cur += 16u;
+        ee_w32(ram, mem, dma_obj + 52u, cur);
+        cur += 32u;
+
+        emit_one(dma_obj + 64u);
+        vtx_cnt = 1u;
+    }
+
+    emit_one(vtx);
+    ee_w32(ram, mem, dma_obj + 44u, vtx_cnt + 1u);
+    ee_w128(ram, mem, dma_obj + 64u, ee_r128(ram, mem, vtx + 0u));
+    ee_w128(ram, mem, dma_obj + 80u, ee_r128(ram, mem, vtx + 16u));
+    if constexpr (HasUv) {
+        ee_w128(ram, mem, dma_obj + 96u, ee_r128(ram, mem, vtx + 32u));
+    }
+    ee_w32(ram, mem, dma_obj + 56u, cur);
+}
+
+static void hle_h3d_emit_vtx_tex(CpuContext& ctx)   { hle_h3d_emit_vtx_impl<true>(ctx); }
+static void hle_h3d_emit_vtx_notex(CpuContext& ctx) { hle_h3d_emit_vtx_impl<false>(ctx); }
+
+// Native C++ HLE for H3D DMA vertex packet close/flush: func_001f2010(dma_obj)
+static void hle_h3d_flush_vtx_pkt(CpuContext& ctx) {
+    EeMemory* const mem = ctx.mem;
+    uint8_t* const __restrict ram = mem->main_ram();
+    const uint32_t dma_obj = ctx.u32(4);
+    if (__builtin_expect(ee_r32(ram, mem, dma_obj + 32u) == 0u, 0)) return;
+
+    const uint32_t pkt_start = ee_r32(ram, mem, dma_obj + 52u);
+    uint32_t       cur       = ee_r32(ram, mem, dma_obj + 56u);
+    const uint32_t qwc       = ((cur - pkt_start) >> 4) - 1u;
+
+    ee_w32(ram, mem, pkt_start + 0u,  0x10000000u | qwc);
+    ee_w32(ram, mem, pkt_start + 4u,  0u);
+    ee_w32(ram, mem, pkt_start + 8u,  0x01000101u);
+    ee_w32(ram, mem, pkt_start + 12u, 0x6c008000u | (qwc << 16));
+    ee_w32(ram, mem, pkt_start + 16u, ee_r32(ram, mem, dma_obj + 44u));
+    ee_w32(ram, mem, pkt_start + 20u, 0u);
+    ee_w32(ram, mem, pkt_start + 24u, 0u);
+    ee_w32(ram, mem, pkt_start + 28u, 0u);
+
+    const uint8_t  col_flag = ee_r8(ram, mem, dma_obj + 40u);
+    const uint32_t mode     = ee_r32(ram, mem, dma_obj + 48u) + (col_flag == 0u ? 2u : 0u);
+    ee_w32(ram, mem, cur + 0u,  0x10000000u);
+    ee_w32(ram, mem, cur + 4u,  0u);
+    ee_w32(ram, mem, cur + 8u,  0u);
+    ee_w32(ram, mem, cur + 12u, 0x14000000u | mode);
+    cur += 16u;
+    ee_w32(ram, mem, cur + 0u,  0x60000000u);
+    ee_w32(ram, mem, cur + 4u,  0u);
+    ee_w32(ram, mem, cur + 8u,  0u);
+    ee_w32(ram, mem, cur + 12u, 0u);
+    cur += 16u;
+
+    const uint32_t h3d_ctx = ee_r32(ram, mem, dma_obj + 112u);
+    uint32_t pkt_addr = 0u;
+    if (__builtin_expect(!h3d_pkt_commit_fast(ram, mem, h3d_ctx + 288u, cur, pkt_addr), 0)) {
+        // Rare overflow path: delegate to original func_001ef380
+        ctx.set_u32(4, h3d_ctx + 288u);
+        ctx.set_u32(5, cur);
+        hle_h3d_pkt_commit(ctx);
+        pkt_addr = ctx.u32(2);
+    }
+    if (__builtin_expect(!h3d_list_push_fast(ram, mem, h3d_ctx + 13760u, pkt_addr, 0u), 0)) {
+        ctx.set_u32(4, h3d_ctx + 13760u);
+        ctx.set_u32(5, pkt_addr);
+        ctx.f[12].u = 0u;
+        hle_h3d_list_push(ctx);
+    }
+
+    ee_w32(ram, mem, dma_obj + 32u, 0u);
+    ee_w32(ram, mem, dma_obj + 36u, 0u);
+    ee_w8 (ram, mem, dma_obj + 40u, 1u);
+    ee_w32(ram, mem, dma_obj + 44u, 0u);
+    ee_w32(ram, mem, dma_obj + 48u, 0u);
+    ee_w32(ram, mem, dma_obj + 52u, 0u);
+    ee_w32(ram, mem, dma_obj + 56u, 0u);
 }
 
 template <uint32_t Addr>
@@ -1435,39 +1747,41 @@ void hle_h3d_submit_quad_impl(CpuContext& ctx) {
     bool is_battle_bg = false;
     bool shifted_pause = false;
     uint32_t saved_x[4] = {};
-    uint32_t vptr = ctx.u32(4); // a0 = 4 x 24-byte H3D vertices {x, y, z, u, v, rgba}
+    const uint32_t vptr = ctx.u32(4); // a0 = 4 x 24-byte H3D vertices {x, y, z, u, v, rgba}
     if (ctx.mem && vptr >= 0x00001000u && vptr + 96u <= EeMemory::MAIN_RAM_SIZE) {
-        uint32_t z_bits = ctx.mem->read32(vptr + 8u);
+        uint8_t* const __restrict ram = ctx.mem->main_ram();
         float z = 0.0f;
-        std::memcpy(&z, &z_bits, sizeof(float));
+        std::memcpy(&z, ram + vptr + 8u, sizeof(float));
         is_battle_bg = (z >= 384.0f);
         is_stand = (!is_battle_bg && z >= 128.0f);
 
         // Center battle PAUSE graphic (100x40 at [270..370] x [220..260] in 640x480 space)
         // onto the 848px true-widescreen center (+104.0f -> [374..474]).
+        // Fast reject on vertex 0's X coordinate so 99.9% of battle quads skip 7 reads + min/max.
         if (Addr == 0x001042a0u && g_battle_wide_active && !is_stand && !is_battle_bg) {
-            float vx[4], vy[4];
-            for (int i = 0; i < 4; ++i) {
-                uint32_t xb = ctx.mem->read32(vptr + static_cast<uint32_t>(i * 24));
-                uint32_t yb = ctx.mem->read32(vptr + static_cast<uint32_t>(i * 24 + 4));
-                saved_x[i] = xb;
-                std::memcpy(&vx[i], &xb, sizeof(float));
-                std::memcpy(&vy[i], &yb, sizeof(float));
-            }
-            float min_x = std::min({vx[0], vx[1], vx[2], vx[3]});
-            float max_x = std::max({vx[0], vx[1], vx[2], vx[3]});
-            float min_y = std::min({vy[0], vy[1], vy[2], vy[3]});
-            float max_y = std::max({vy[0], vy[1], vy[2], vy[3]});
-            if (std::fabs(min_x - 270.0f) < 0.5f && std::fabs(max_x - 370.0f) < 0.5f &&
-                std::fabs(min_y - 220.0f) < 1.0f && std::fabs(max_y - 260.0f) < 1.0f) {
-                constexpr float kPauseShiftX = (kBattleWideVirtW - 640.0f) * 0.5f; // +104.0f
+            float vx0 = 0.0f;
+            std::memcpy(&vx0, ram + vptr, sizeof(float));
+            if (__builtin_expect(std::fabs(vx0 - 270.0f) < 0.5f || std::fabs(vx0 - 370.0f) < 0.5f, 0)) {
+                float vx[4], vy[4];
                 for (int i = 0; i < 4; ++i) {
-                    float nx = vx[i] + kPauseShiftX;
-                    uint32_t nxb = 0u;
-                    std::memcpy(&nxb, &nx, sizeof(float));
-                    ctx.mem->write32(vptr + static_cast<uint32_t>(i * 24), nxb);
+                    const uint32_t off = vptr + static_cast<uint32_t>(i * 24);
+                    std::memcpy(&saved_x[i], ram + off, 4);
+                    std::memcpy(&vx[i], ram + off, 4);
+                    std::memcpy(&vy[i], ram + off + 4u, 4);
                 }
-                shifted_pause = true;
+                float min_x = std::min({vx[0], vx[1], vx[2], vx[3]});
+                float max_x = std::max({vx[0], vx[1], vx[2], vx[3]});
+                float min_y = std::min({vy[0], vy[1], vy[2], vy[3]});
+                float max_y = std::max({vy[0], vy[1], vy[2], vy[3]});
+                if (std::fabs(min_x - 270.0f) < 0.5f && std::fabs(max_x - 370.0f) < 0.5f &&
+                    std::fabs(min_y - 220.0f) < 1.0f && std::fabs(max_y - 260.0f) < 1.0f) {
+                    constexpr float kPauseShiftX = (kBattleWideVirtW - 640.0f) * 0.5f; // +104.0f
+                    for (int i = 0; i < 4; ++i) {
+                        float nx = vx[i] + kPauseShiftX;
+                        std::memcpy(ram + vptr + static_cast<uint32_t>(i * 24), &nx, 4);
+                    }
+                    shifted_pause = true;
+                }
             }
         }
     }
@@ -1475,17 +1789,21 @@ void hle_h3d_submit_quad_impl(CpuContext& ctx) {
     if (!s_orig) s_orig = lookup_recomp_func(Addr);
     register_hle_hook(Addr, nullptr, "h3d_submit_quad");
     const bool has_z_tag = (is_stand || is_battle_bg);
+    const bool prev_z_active = g_emit_vtx_z_tag_active;
+    const uint32_t prev_z_bits = g_emit_vtx_z_tag_bits;
     if (has_z_tag) {
+        g_emit_vtx_z_tag_active = true;
         g_emit_vtx_z_tag_bits = is_battle_bg ? 0x44000000u : 0x43800000u; // 512.0f vs 256.0f
-        register_hle_hook(0x001f22f0u, hle_h3d_emit_vtx, "h3d_emit_vtx");
     }
     if (s_orig) s_orig(ctx);
     if (has_z_tag) {
-        register_hle_hook(0x001f22f0u, nullptr, "h3d_emit_vtx");
+        g_emit_vtx_z_tag_active = prev_z_active;
+        g_emit_vtx_z_tag_bits = prev_z_bits;
     }
     if (shifted_pause && ctx.mem) {
+        uint8_t* const __restrict ram = ctx.mem->main_ram();
         for (int i = 0; i < 4; ++i) {
-            ctx.mem->write32(vptr + static_cast<uint32_t>(i * 24), saved_x[i]);
+            std::memcpy(ram + vptr + static_cast<uint32_t>(i * 24), &saved_x[i], 4);
         }
     }
     register_hle_hook(Addr, hle_h3d_submit_quad_impl<Addr>, "h3d_submit_quad");
@@ -2077,6 +2395,12 @@ void hle_scePadRead(CpuContext& ctx) {
             global_weapon_chart_data().read_runtime_snapshot(ctx.mem, snap);
             g_hle_cfg.ui->set_weapon_chart_snapshot(snap);
         }
+        // Keep Force Crash list snapshot synchronized with live EE RAM while FC list is open
+        if (g_hle_cfg.ui->is_fc_list_open()) {
+            ForceCrashSnapshot snap;
+            global_force_crash_list_data().read_runtime_snapshot(ctx.mem, snap);
+            g_hle_cfg.ui->set_fc_list_snapshot(snap);
+        }
 
         // Handle completion of backlog-jump confirmation dialog
         int confirmed_jump_idx = -1;
@@ -2318,6 +2642,138 @@ void hle_mpeg_skip(CpuContext& ctx) {
 }
 
 } // namespace
+
+float compute_fc_gauge_glow_pulse(uint64_t frame_index) {
+    constexpr float kTwoPi = 6.28318530717958647692f;
+    constexpr uint64_t kPeriodFrames = 36u; // ~1.2s at 30Hz battle logic
+    const float phase = static_cast<float>(frame_index % kPeriodFrames) * (kTwoPi / static_cast<float>(kPeriodFrames));
+    const float wave = 0.5f - 0.5f * std::cos(phase); // 0.0 -> 1.0 -> 0.0
+    return 0.25f + 0.75f * wave;
+}
+
+bool read_battle_gauge_fc_info(EeMemory* mem, uint32_t gauge_obj,
+                               int32_t& out_x, int32_t& out_y, int16_t& out_fc_val) {
+    if (!mem || gauge_obj < 0x00100000u || gauge_obj + 60u > EeMemory::MAIN_RAM_SIZE) {
+        return false;
+    }
+    const uint32_t gdata = mem->read32(gauge_obj + 56u);
+    if (gdata < 0x00100000u || gdata + 44u > EeMemory::MAIN_RAM_SIZE) {
+        return false;
+    }
+    const uint32_t unit_obj = mem->read32(gdata + 40u);
+    if (unit_obj < 0x00100000u || unit_obj + 60u > EeMemory::MAIN_RAM_SIZE) {
+        return false;
+    }
+    const uint32_t udata = mem->read32(unit_obj + 56u);
+    if (udata < 0x00100000u || udata + 60u > EeMemory::MAIN_RAM_SIZE) {
+        return false;
+    }
+    out_x = static_cast<int32_t>(mem->read32(gdata + 0u));
+    out_y = static_cast<int32_t>(mem->read32(gdata + 4u));
+    out_fc_val = static_cast<int16_t>(mem->read16(udata + 58u));
+    return true;
+}
+
+int16_t read_battle_gauge_tex_id(EeMemory* mem) {
+    if (!mem) return -1;
+    // Matches func_0019fea0: idx = *(uint32_t*)0x0030fe78, entry = 0x00285b08 + idx * 44, tex_id = *(int16_t*)(entry + 2)
+    const uint32_t tex_idx = mem->read32(0x0030fe78u);
+    if (tex_idx > 4096u) return -1;
+    const uint32_t entry_addr = 0x00285b08u + tex_idx * 44u;
+    if (entry_addr + 4u > EeMemory::MAIN_RAM_SIZE) return -1;
+    return static_cast<int16_t>(mem->read16(entry_addr + 2u));
+}
+
+// Wrap func_0019fea0 (battle unit gauge renderer) to overlay a shape-fitted additive
+// pulse glow using the FC gauge's own full-bar sprite (u=[244..255], v=[336..368])
+// whenever a unit's FC gauge is full (>= 10000), covering both player/ally and enemy units.
+void hle_battle_draw_gauge(CpuContext& ctx) {
+    const uint32_t gauge_obj = ctx.u32(4);
+    const uint64_t saved_ra = ctx.u64(31);
+
+    static RecompFunc s_orig = nullptr;
+    if (!s_orig) s_orig = lookup_recomp_func(0x0019fea0u);
+    register_hle_hook(0x0019fea0u, nullptr, "battle_draw_gauge");
+    if (s_orig) s_orig(ctx);
+    register_hle_hook(0x0019fea0u, hle_battle_draw_gauge, "battle_draw_gauge");
+
+    int32_t gx = 0;
+    int32_t gy = 0;
+    int16_t fc_val = 0;
+    const int16_t tex_id = read_battle_gauge_tex_id(ctx.mem);
+    if (tex_id >= 0 && read_battle_gauge_fc_info(ctx.mem, gauge_obj, gx, gy, fc_val) &&
+        fc_val >= kBattleFcGaugeMax) {
+        static RecompFunc s_set_color   = nullptr;
+        static RecompFunc s_reset_color = nullptr;
+        static RecompFunc s_set_scale   = nullptr;
+        static RecompFunc s_draw_sprite = nullptr;
+        if (!s_set_color)   s_set_color   = lookup_recomp_func(0x0010b6b8u);
+        if (!s_reset_color) s_reset_color = lookup_recomp_func(0x0010b780u);
+        if (!s_set_scale)   s_set_scale   = lookup_recomp_func(0x0010bfb0u);
+        if (!s_draw_sprite) s_draw_sprite = lookup_recomp_func(0x0011d078u);
+
+        auto call_guest = [&](RecompFunc fn, uint32_t addr) {
+            if (fn) {
+                fn(ctx);
+            } else {
+                try_invoke_hle(ctx, addr);
+            }
+        };
+
+        const uint32_t saved_sp = ctx.u32(29);
+        if (saved_sp >= 0x00100020u && saved_sp <= EeMemory::MAIN_RAM_SIZE &&
+            ((s_set_color && s_reset_color && s_set_scale && s_draw_sprite) || !s_orig)) {
+            // Stage full FC bar UV rect {244, 336, 255, 368} on guest stack so the additive
+            // glow inherits the exact tapered silhouette (narrow bottom, wide top) of the FC gauge.
+            const uint32_t rect_sp = saved_sp - 16u;
+            ctx.set_u32(29, rect_sp);
+            ctx.mem->write16(rect_sp + 0u, 244u);
+            ctx.mem->write16(rect_sp + 2u, 336u);
+            ctx.mem->write16(rect_sp + 4u, 255u);
+            ctx.mem->write16(rect_sp + 6u, 368u);
+
+            const int32_t fc_x = gx + 169;
+            const int32_t fc_y = gy + 4;
+            const float pulse = compute_fc_gauge_glow_pulse(g_hle_stats.vsync_count);
+
+            ctx.f[12].f = 1.0f;
+            ctx.f[13].f = 1.0f;
+            call_guest(s_set_scale, 0x0010bfb0u);
+
+            auto emit_glow_sprite = [&](int32_t x, int32_t y, float a, float r, float g, float b) {
+                ctx.f[12].f = a;
+                ctx.f[13].f = r;
+                ctx.f[14].f = g;
+                ctx.f[15].f = b;
+                call_guest(s_set_color, 0x0010b6b8u);
+
+                ctx.set_s32(4, tex_id);
+                ctx.set_s32(5, x);
+                ctx.set_s32(6, y);
+                ctx.set_u32(7, 0u);       // flip_flags = 0
+                ctx.set_u32(8, rect_sp);  // UV rect {244, 336, 255, 368}
+                ctx.set_u32(9, 1u);       // H3D additive blend (Cs * As + Cd)
+                ctx.f[12].f = 0.0f;       // z_offset = 0
+                call_guest(s_draw_sprite, 0x0011d078u);
+            };
+
+            // Subtle 1px silhouette-conforming outer glow (4 cardinal offsets)
+            const float halo_a = pulse * 0.14f;
+            emit_glow_sprite(fc_x - 1, fc_y,     halo_a, 0.85f, 0.96f, 1.00f);
+            emit_glow_sprite(fc_x + 1, fc_y,     halo_a, 0.85f, 0.96f, 1.00f);
+            emit_glow_sprite(fc_x,     fc_y - 1, halo_a, 0.85f, 0.96f, 1.00f);
+            emit_glow_sprite(fc_x,     fc_y + 1, halo_a, 0.85f, 0.96f, 1.00f);
+
+            // Bright core glow strictly inside the FC gauge shape
+            emit_glow_sprite(fc_x, fc_y, pulse * 0.85f, 1.00f, 1.00f, 1.00f);
+
+            call_guest(s_reset_color, 0x0010b780u);
+            ctx.set_u32(29, saved_sp);
+        }
+    }
+
+    ctx.set_u64(31, saved_ra);
+}
 
 void hle_notify_vsync(int extra_vsyncs) {
     if (g_hle_cfg.vif) {
@@ -2760,6 +3216,7 @@ void hle_init(const HleConfig& cfg) {
     register_hle_hook(0x0019d238u, hle_event_wait_camera, "event_wait_camera");
     register_hle_hook(0x0019fb30u, hle_battle_set_gauge_pos, "battle_set_gauge_pos");
     register_hle_hook(0x0019fd90u, hle_battle_init_gauge_pos, "battle_init_gauge_pos");
+    register_hle_hook(0x0019fea0u, hle_battle_draw_gauge, "battle_draw_gauge");
     register_hle_hook(0x001a2210u, hle_battle_open_combat_create, "battle_open_combat_create");
     register_hle_hook(0x001c2038u, hle_battle_draw_map, "battle_draw_map");
     register_hle_hook(0x0020f0b4u, hle_ret0, "ADXT_Init");
@@ -2794,6 +3251,14 @@ void hle_init(const HleConfig& cfg) {
     register_hle_hook(0x0023b564u, hle_memcpy, "memcpy");
     register_hle_hook(0x0023b614u, hle_memmove, "memmove");
     register_hle_hook(0x0023b718u, hle_memset, "memset");
+
+    // 9. Native H3D hot DMA vertex builder & draw-list HLE hooks (battle multi-enemy Core 0 speedup)
+    register_hle_hook(0x001ef380u, hle_h3d_pkt_commit, "h3d_pkt_commit");
+    register_hle_hook(0x001f2010u, hle_h3d_flush_vtx_pkt, "h3d_flush_vtx_pkt");
+    register_hle_hook(0x001f2130u, hle_h3d_emit_vtx_notex, "h3d_emit_vtx_notex");
+    register_hle_hook(0x001f22f0u, hle_h3d_emit_vtx_tex, "h3d_emit_vtx_tex");
+    register_hle_hook(0x00254270u, hle_h3d_list_push, "h3d_list_push");
+    register_hle_hook(0x00254400u, hle_h3d_list_pop, "h3d_list_pop");
 }
 
 AdvReadTextManager& hle_adv_read_text_manager() {

@@ -138,4 +138,12 @@ enum class AdvJumpStopReason : int {
 AdvJumpStopReason hle_check_adv_jump_stop_reason(EeMemory* mem);
 const char* hle_adv_jump_stop_toast(AdvJumpStopReason reason);
 
+// Battle UI: pulse glow effect on full (10000) Force Crash gauges (all units)
+constexpr int16_t kBattleFcGaugeMax = 10000;
+float compute_fc_gauge_glow_pulse(uint64_t frame_index);
+bool read_battle_gauge_fc_info(EeMemory* mem, uint32_t gauge_obj,
+                               int32_t& out_x, int32_t& out_y, int16_t& out_fc_val);
+int16_t read_battle_gauge_tex_id(EeMemory* mem);
+void hle_battle_draw_gauge(CpuContext& ctx);
+
 } // namespace bfe

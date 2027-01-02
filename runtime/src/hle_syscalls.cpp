@@ -232,9 +232,29 @@ void handle_syscall(CpuContext& ctx, uint32_t pc) {
             break;
         }
 
+        case 0x4B: { // GetOsdConfigParam(u32* param)
+            // Return version=0 so sceScfGetTimeZone()==540 and sceScfGetSummerTime()==0,
+            // making sceScfGetLocalTimefromRTC() add 0 minutes to the local time returned by sceCdReadClock().
+            if (ctx.mem && a0 != 0) {
+                ctx.mem->write32(a0, 0u);
+            }
+            ctx.set_s32(2, 0);
+            break;
+        }
+
         case 0x64: // FlushCache
             ctx.set_s32(2, 0);
             break;
+
+        case 0x6F: { // GetOsdConfigParam2(void* param, int size, int offset)
+            if (ctx.mem && a0 != 0 && a1 > 0 && a1 <= 256u) {
+                for (uint32_t i = 0; i < a1; ++i) {
+                    ctx.mem->write8(a0 + i, 0u);
+                }
+            }
+            ctx.set_s32(2, 0);
+            break;
+        }
 
         case 0x70: // GsGetIMR
             ctx.set_u32(2, g_gs_imr);

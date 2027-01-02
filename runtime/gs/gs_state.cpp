@@ -111,6 +111,7 @@ void GsState::reset() {
     hwreg_h_     = 0;
     hwreg_origin_zero_ = false;
     active_hwreg_slot_ = -1;
+    last_pending_slot_ = -1;
     pending_active_mask_ = 0;
     pending_lru_clock_ = 0;
     for (size_t i = 0; i < kMaxPendingSlots; ++i) {
@@ -124,7 +125,7 @@ void GsState::reset() {
     last_slot_content_key_ = 0;
     tex_slot_cache_.clear();
     content_table_clear();
-    clut_cache_valid_ = false;
+    for (auto& ce : clut_cache_) ce.valid = false;
     render_state_valid_ = false;
     vqueue_.clear();
 }
@@ -602,10 +603,14 @@ void GsState::write_hwreg_data(const uint8_t* data, size_t bytes) {
             }
         };
 
-        if (bytes >= 4096u) {
-            hash_range(data, 256u, 64u);
-            hash_range(data + 256u, bytes - 512u, 256u);
-            hash_range(data + bytes - 256u, 256u, 64u);
+        if (bytes >= 16384u) {
+            hash_range(data, 128u, 64u);
+            hash_range(data + 128u, bytes - 256u, 512u);
+            hash_range(data + bytes - 128u, 128u, 64u);
+        } else if (bytes >= 4096u) {
+            hash_range(data, 128u, 64u);
+            hash_range(data + 128u, bytes - 256u, 256u);
+            hash_range(data + bytes - 128u, 128u, 64u);
         } else {
             hash_range(data, bytes, 64u);
         }
@@ -890,10 +895,7 @@ uint64_t GsState::ensure_texture_uploaded(int ctxt, int& out_w, int& out_h) {
     uint32_t pending_h1 = 0;
     uint32_t pending_h2 = 0;
     if (expected_bytes > 0) {
-        uint64_t mask = pending_active_mask_;
-        while (mask) {
-            int i = __builtin_ctzll(mask);
-            mask &= mask - 1ull;
+        auto try_match_slot = [&](int i) -> bool {
             auto& ps = pending_slots_[i];
             if (ps.dbp == tbp0 && ps.dpsm == psm &&
                 ps.w == static_cast<uint32_t>(out_w) && ps.h == static_cast<uint32_t>(out_h) &&
@@ -908,8 +910,22 @@ uint64_t GsState::ensure_texture_uploaded(int ctxt, int& out_w, int& out_h) {
                     pending_h2 = ps.hash2;
                     ps.consumed = true;
                     ps.lru_tick = ++pending_lru_clock_;
-                    break;
+                    last_pending_slot_ = i;
+                    return true;
                 }
+            }
+            return false;
+        };
+        if (last_pending_slot_ >= 0 &&
+            (pending_active_mask_ & (1ull << last_pending_slot_)) != 0ull &&
+            try_match_slot(last_pending_slot_)) {
+            // Fast 1-entry pending slot hit
+        } else {
+            uint64_t mask = pending_active_mask_;
+            while (mask) {
+                int i = __builtin_ctzll(mask);
+                mask &= mask - 1ull;
+                if (try_match_slot(i)) break;
             }
         }
     }
@@ -997,8 +1013,8 @@ uint64_t GsState::ensure_texture_uploaded(int ctxt, int& out_w, int& out_h) {
         }
     }
 
-    // Build CLUT (if paletted) using 1-entry page-tracked cache, and compute fast dual-32-bit content hash
-    const uint32_t* clut = clut_cache_rgba_;
+    // Build CLUT (if paletted) using 16-entry page-tracked cache, and compute fast dual-32-bit content hash
+    const uint32_t* clut = nullptr;
     uint32_t h1 = 2166136261u;
     uint32_t h2 = 0x9E3779B9u;
     auto mix32 = [&](uint32_t v) {
@@ -1020,9 +1036,13 @@ uint64_t GsState::ensure_texture_uploaded(int ctxt, int& out_w, int& out_h) {
         uint32_t cg1 = std::max(page_gen_lo_[cp1], page_gen_hi_[cp1]);
         uint64_t clut_sig = (static_cast<uint64_t>(cg0) << 32) | static_cast<uint64_t>(cg1);
 
-        if (!clut_cache_valid_ || clut_cache_cbp_ != cbp || clut_cache_cpsm_ != cpsm ||
-            clut_cache_csm_ != csm || clut_cache_csa_ != csa ||
-            clut_cache_entries_ != entries || clut_cache_sig_ != clut_sig) {
+        uint32_t cidx = (cbp ^ (csa << 2) ^ (static_cast<uint32_t>(entries) >> 4)) & (kClutCacheSize - 1u);
+        ClutCacheEntry& ce = clut_cache_[cidx];
+        clut = ce.rgba;
+
+        if (!ce.valid || ce.cbp != cbp || ce.cpsm != cpsm ||
+            ce.csm != csm || ce.csa != csa ||
+            ce.entries != entries || ce.sig != clut_sig) {
             uint32_t ch1 = 2166136261u;
             uint32_t ch2 = 0x9E3779B9u;
             uint32_t csa_off = (entries == 16) ? (csa << 4) : 0u;
@@ -1041,7 +1061,7 @@ uint64_t GsState::ensure_texture_uploaded(int ctxt, int& out_w, int& out_h) {
                     uint32_t b = (raw >> 16) & 0xFFu;
                     uint32_t a = ps2_alpha_to_u8((raw >> 24) & 0xFFu);
                     uint32_t col = r | (g << 8) | (b << 16) | (a << 24);
-                    clut_cache_rgba_[i] = col;
+                    ce.rgba[i] = col;
                     ch1 = (ch1 ^ col) * 16777619u;
                     ch2 = (ch2 ^ (col + 0x9E3779B9u)) * 2246822519u;
                 }
@@ -1068,23 +1088,23 @@ uint64_t GsState::ensure_texture_uploaded(int ctxt, int& out_w, int& out_h) {
                     uint32_t b = (raw >> 16) & 0xFFu;
                     uint32_t a = ps2_alpha_to_u8((raw >> 24) & 0xFFu);
                     uint32_t col = r | (g << 8) | (b << 16) | (a << 24);
-                    clut_cache_rgba_[i] = col;
+                    ce.rgba[i] = col;
                     ch1 = (ch1 ^ col) * 16777619u;
                     ch2 = (ch2 ^ (col + 0x9E3779B9u)) * 2246822519u;
                 }
             }
-            clut_cache_valid_   = true;
-            clut_cache_cbp_     = cbp;
-            clut_cache_cpsm_    = cpsm;
-            clut_cache_csm_     = csm;
-            clut_cache_csa_     = csa;
-            clut_cache_entries_ = entries;
-            clut_cache_sig_     = clut_sig;
-            clut_cache_h1_      = ch1;
-            clut_cache_h2_      = ch2;
+            ce.valid   = true;
+            ce.cbp     = cbp;
+            ce.cpsm    = cpsm;
+            ce.csm     = csm;
+            ce.csa     = csa;
+            ce.entries = entries;
+            ce.sig     = clut_sig;
+            ce.h1      = ch1;
+            ce.h2      = ch2;
         }
-        mix32(clut_cache_h1_);
-        mix32(clut_cache_h2_);
+        mix32(ce.h1);
+        mix32(ce.h2);
     }
 
     // O(1) fast path: if a pending slot or the last direct HWREG transfer wrote this exact full texture at (0,0),
@@ -1916,7 +1936,6 @@ bool GsState::write_clut_points_from_vu1(uint64_t gif_tag_lo, uint64_t gif_tag_h
         return false;
     }
 
-    vqueue_.clear();
     ++stats_.gif_packets;
 
     constexpr uint32_t kMask = static_cast<uint32_t>(VRAM_SIZE - 1u);
@@ -2063,7 +2082,6 @@ bool GsState::submit_vu1_2d_strip(uint64_t gif_tag_lo, uint64_t gif_tag_hi,
     bool fst = (attr & (1u << 8)) != 0;
     int ctxt = (attr & (1u << 9)) ? 1 : 0;
 
-    vqueue_.clear();
     ++stats_.gif_packets;
 
     uint32_t fbp = static_cast<uint32_t>(frame_[ctxt] & 0x1FFu);
@@ -2096,6 +2114,95 @@ bool GsState::submit_vu1_2d_strip(uint64_t gif_tag_lo, uint64_t gif_tag_hi,
     constexpr float kInvZ  = 1.0f / 16777215.0f;
     const float u_scale = (tme && fst) ? (kInv16 * inv_w) : kInv16;
     const float v_scale = (tme && fst) ? (kInv16 * inv_h) : kInv16;
+
+    // Ultra-fast dedicated path for 4-vertex TRIANGLE_STRIP quads (~99% of battle sprites/effects).
+    // Avoids large 64-vertex/192-vertex stack arrays and secondary copy loops.
+    if (__builtin_expect(n_verts == 4u && prim_type == 4u, 1)) {
+        GsVertex qv[4];
+        bool k2 = true, k3 = true;
+        for (uint32_t v = 0; v < 4u; ++v) {
+            const float* pos = reinterpret_cast<const float*>(vu1_mem + in_q * 16u);
+            in_q = (in_q + 1u) & 0x3FFu;
+
+            const int32_t x16 = static_cast<int32_t>((pos[0] + off_x) * 16.0f) & 0xFFFF;
+            const int32_t y16 = static_cast<int32_t>((pos[1] + off_y) * 16.0f) & 0xFFFF;
+            const float pz = pos[2];
+            float gz;
+            if (__builtin_expect(pz < 128.0f, 1)) {
+                uint32_t z_raw = static_cast<uint32_t>(static_cast<int32_t>(pz * 16.0f));
+                uint32_t z_val = is_xyzf ? ((z_raw >> 4) & 0xFFFFFFu) : z_raw;
+                gz = static_cast<float>(z_val) * kInvZ;
+            } else {
+                gz = (pz >= 384.0f) ? -2.0f : -1.0f;
+            }
+            if (v >= 2u && pos[3] != 0.0f) {
+                bool k = ((static_cast<uint32_t>(static_cast<int32_t>(pos[3] * 16.0f)) & 0x8000u) == 0u);
+                if (v == 2u) k2 = k; else k3 = k;
+            }
+
+            float u_val = cur_u_;
+            float v_val = cur_v_;
+            if (has_uv) {
+                const float* uv = reinterpret_cast<const float*>(vu1_mem + in_q * 16u);
+                in_q = (in_q + 1u) & 0x3FFu;
+                u_val = static_cast<float>(static_cast<uint32_t>(static_cast<int32_t>(uv[0] * 16.0f)) & 0x3FFFu) * u_scale;
+                v_val = static_cast<float>(static_cast<uint32_t>(static_cast<int32_t>(uv[1] * 16.0f)) & 0x3FFFu) * v_scale;
+            } else if (tme && fst) {
+                u_val *= inv_w;
+                v_val *= inv_h;
+            }
+
+            const uint32_t* col = reinterpret_cast<const uint32_t*>(vu1_mem + in_q * 16u);
+            in_q = (in_q + 1u) & 0x3FFu;
+
+            GsVertex& gv = qv[v];
+            gv.x = static_cast<float>(x16 - ofx) * kInv16;
+            gv.y = static_cast<float>(y16 - ofy) * kInv16;
+            gv.z = gz;
+            gv.u = u_val;
+            gv.v = v_val;
+            gv.q = 1.0f;
+            gv.r = static_cast<uint8_t>(col[0] & 0xFFu);
+            gv.g = static_cast<uint8_t>(col[1] & 0xFFu);
+            gv.b = static_cast<uint8_t>(col[2] & 0xFFu);
+            gv.a = static_cast<uint8_t>(col[3] & 0xFFu);
+        }
+
+        GsVertex out_tris[6];
+        size_t out_n = 0;
+        size_t n_draws_equiv = 0;
+        if (k2) {
+            out_tris[0] = qv[0]; out_tris[1] = qv[1]; out_tris[2] = qv[2];
+            out_n = 3;
+            n_draws_equiv = 1;
+        }
+        if (k3) {
+            out_tris[out_n + 0] = qv[1]; out_tris[out_n + 1] = qv[2]; out_tris[out_n + 2] = qv[3];
+            out_n += 3;
+            ++n_draws_equiv;
+        }
+        if (out_n > 0) {
+            if (__builtin_expect(tme && fst && out_tris[0].z < -0.5f && out_tris[0].z > -1.5f, 0)) {
+                clamp_stand_fractional_uvs(out_tris, out_n, tex_w, tex_h);
+            }
+            if (__builtin_expect(!tme, 0)) {
+                expand_battle_fullscreen_quad(out_tris, out_n, tme, widescreen_virt_w_);
+            }
+            renderer_->draw_triangles(out_tris, out_n, tex_key, tme, modulate);
+            stats_.draw_calls += n_draws_equiv;
+            stats_.triangles_drawn += out_n / 3;
+            if (!tme) {
+                stats_.draws_untex += n_draws_equiv;
+            } else if (!at.enabled || at.atst == 1) {
+                stats_.draws_noatest_tex += n_draws_equiv;
+            } else if (at.atst == 6) {
+                stats_.draws_atest_gt += n_draws_equiv;
+            } else {
+                stats_.draws_atest_other += n_draws_equiv;
+            }
+        }
+        return true;
+    }
 
     GsVertex verts[64];
     bool     kick[64];

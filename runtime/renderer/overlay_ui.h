@@ -7,6 +7,7 @@
 namespace bfe {
 
 class WeaponChartData;
+class ForceCrashListData;
 class GotfSmallFont;
 
 // Lightweight RGBA8 software overlay rasterizer for the Vita/Linux settings menu, weapon chart, and toast banner.
@@ -15,7 +16,7 @@ class GotfSmallFont;
 class OverlayUiCanvas {
 public:
     static constexpr int kMenuW    = 480;
-    static constexpr int kMenuH    = 384;
+    static constexpr int kMenuH    = 420;
     static constexpr int kConfirmW = 420;
     static constexpr int kConfirmH = 160;
     static constexpr int kChartW   = 920;
@@ -32,6 +33,10 @@ public:
     // Render the scrollable Japanese weapon development chart into RGBA8 (kChartW x kChartH)
     static void render_weapon_chart(const OverlayMenuState& ov, const WeaponChartData& data,
                                     const GotfSmallFont& font, std::vector<uint32_t>& out_rgba);
+
+    // Render the scrollable Japanese Force Crash unlock list into RGBA8 (kChartW x kChartH)
+    static void render_force_crash_list(const OverlayMenuState& ov, const ForceCrashListData& data,
+                                        const GotfSmallFont& font, std::vector<uint32_t>& out_rgba);
 
     // Render the toast banner into RGBA8 (kToastW x kToastH)
     static void render_toast(const std::string& text, std::vector<uint32_t>& out_rgba);

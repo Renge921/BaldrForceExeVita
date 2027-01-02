@@ -1,4 +1,5 @@
 #include "weapon_chart.h"
+#include "force_crash_list.h"
 #include "disc_fs.h"
 #include "gotf_font.h"
 #include "memory.h"
@@ -511,6 +512,7 @@ GotfSmallFont& global_gotf_font() {
 void init_weapon_chart_assets(const DiscFs* disc, const EeMemory* mem) {
     global_gotf_font().load(disc, mem);
     global_weapon_chart_data().load_from_disc_and_memory(disc, mem);
+    global_force_crash_list_data().load_from_disc(disc);
 }
 
 } // namespace bfe

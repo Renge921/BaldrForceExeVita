@@ -3,10 +3,14 @@
 #include "recomp_runtime.h"
 #if defined(__vita__)
 #include <psp2/io/stat.h>
+#include <psp2/rtc.h>
+#else
+#include <sys/stat.h>
 #endif
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -119,21 +123,113 @@ bool wildcard_match(const std::string& pat, const std::string& str) {
     return pi == pat.size();
 }
 
-void write_mc_dirent(EeMemory* mem, uint32_t addr, const std::string& name, bool is_dir, uint32_t size) {
+struct McTimestamp {
+    uint8_t  sec   = 0;
+    uint8_t  min   = 0;
+    uint8_t  hour  = 0;
+    uint8_t  day   = 1;
+    uint8_t  month = 1;
+    uint16_t year  = 2000;
+};
+
+McTimestamp get_current_local_timestamp() {
+    McTimestamp ts{};
+#if defined(__vita__)
+    SceDateTime dt{};
+    if (sceRtcGetCurrentClockLocalTime(&dt) >= 0) {
+        ts.sec   = static_cast<uint8_t>(std::min<int>(dt.second, 59));
+        ts.min   = static_cast<uint8_t>(std::min<int>(dt.minute, 59));
+        ts.hour  = static_cast<uint8_t>(std::min<int>(dt.hour, 23));
+        ts.day   = static_cast<uint8_t>(std::clamp<int>(dt.day, 1, 31));
+        ts.month = static_cast<uint8_t>(std::clamp<int>(dt.month, 1, 12));
+        ts.year  = static_cast<uint16_t>(dt.year);
+    }
+#else
+    std::time_t now = std::time(nullptr);
+    std::tm lt{};
+#if defined(_WIN32)
+    if (localtime_s(&lt, &now) == 0) {
+#else
+    if (localtime_r(&now, &lt) != nullptr) {
+#endif
+        ts.sec   = static_cast<uint8_t>(std::clamp(lt.tm_sec, 0, 59));
+        ts.min   = static_cast<uint8_t>(std::clamp(lt.tm_min, 0, 59));
+        ts.hour  = static_cast<uint8_t>(std::clamp(lt.tm_hour, 0, 23));
+        ts.day   = static_cast<uint8_t>(std::clamp(lt.tm_mday, 1, 31));
+        ts.month = static_cast<uint8_t>(std::clamp(lt.tm_mon + 1, 1, 12));
+        ts.year  = static_cast<uint16_t>(lt.tm_year + 1900);
+    }
+#endif
+    return ts;
+}
+
+void get_host_file_timestamps(const fs::path& host_path, McTimestamp& ctime_out, McTimestamp& mtime_out) {
+    McTimestamp fallback = get_current_local_timestamp();
+    ctime_out = fallback;
+    mtime_out = fallback;
+    if (host_path.empty()) return;
+
+#if defined(__vita__)
+    SceIoStat st{};
+    std::string pstr = host_path.string();
+    if (sceIoGetstat(pstr.c_str(), &st) >= 0) {
+        auto from_sce = [](const SceDateTime& dt, const McTimestamp& fb) -> McTimestamp {
+            if (dt.year == 0) return fb;
+            McTimestamp t{};
+            t.sec   = static_cast<uint8_t>(std::min<int>(dt.second, 59));
+            t.min   = static_cast<uint8_t>(std::min<int>(dt.minute, 59));
+            t.hour  = static_cast<uint8_t>(std::min<int>(dt.hour, 23));
+            t.day   = static_cast<uint8_t>(std::clamp<int>(dt.day, 1, 31));
+            t.month = static_cast<uint8_t>(std::clamp<int>(dt.month, 1, 12));
+            t.year  = static_cast<uint16_t>(dt.year);
+            return t;
+        };
+        ctime_out = from_sce(st.st_ctime, fallback);
+        mtime_out = from_sce(st.st_mtime, fallback);
+    }
+#else
+    struct stat st{};
+    if (::stat(host_path.string().c_str(), &st) == 0) {
+        auto from_time_t = [&](std::time_t tt) -> McTimestamp {
+            std::tm lt{};
+#if defined(_WIN32)
+            if (localtime_s(&lt, &tt) != 0) return fallback;
+#else
+            if (localtime_r(&tt, &lt) == nullptr) return fallback;
+#endif
+            McTimestamp t{};
+            t.sec   = static_cast<uint8_t>(std::clamp(lt.tm_sec, 0, 59));
+            t.min   = static_cast<uint8_t>(std::clamp(lt.tm_min, 0, 59));
+            t.hour  = static_cast<uint8_t>(std::clamp(lt.tm_hour, 0, 23));
+            t.day   = static_cast<uint8_t>(std::clamp(lt.tm_mday, 1, 31));
+            t.month = static_cast<uint8_t>(std::clamp(lt.tm_mon + 1, 1, 12));
+            t.year  = static_cast<uint16_t>(lt.tm_year + 1900);
+            return t;
+        };
+        ctime_out = from_time_t(st.st_ctime);
+        mtime_out = from_time_t(st.st_mtime);
+    }
+#endif
+}
+
+void write_mc_dirent(EeMemory* mem, uint32_t addr, const std::string& name, bool is_dir, uint32_t size,
+                     const fs::path& host_path) {
     // PS2 sceMcTblGetDir is 64 bytes
     for (uint32_t i = 0; i < 64; ++i) mem->write8(addr + i, 0);
     // +0x00: _Create (8 bytes: resv, sec, min, hour, day, month, year_lo, year_hi)
     // +0x08: _Modify (8 bytes)
-    auto write_ts = [&](uint32_t off) {
-        mem->write8(addr + off + 1, 0);
-        mem->write8(addr + off + 2, 0);
-        mem->write8(addr + off + 3, 12);
-        mem->write8(addr + off + 4, 1);
-        mem->write8(addr + off + 5, 1);
-        mem->write16(addr + off + 6, 2026);
+    McTimestamp ctime_ts{}, mtime_ts{};
+    get_host_file_timestamps(host_path, ctime_ts, mtime_ts);
+    auto write_ts = [&](uint32_t off, const McTimestamp& ts) {
+        mem->write8(addr + off + 1, ts.sec);
+        mem->write8(addr + off + 2, ts.min);
+        mem->write8(addr + off + 3, ts.hour);
+        mem->write8(addr + off + 4, ts.day);
+        mem->write8(addr + off + 5, ts.month);
+        mem->write16(addr + off + 6, ts.year);
     };
-    write_ts(0x00);
-    write_ts(0x08);
+    write_ts(0x00, ctime_ts);
+    write_ts(0x08, mtime_ts);
     // +0x10: FileSizeByte (uint32_t)
     mem->write32(addr + 0x10u, size);
     // +0x14: AttrFile (uint16_t) — note: in PS2 SDK sceMcTblGetDir, AttrFile is at +0x14 (after 4B FileSizeByte)
@@ -389,11 +485,12 @@ void hle_sceMcGetDir(CpuContext& ctx) {
         // PS2 MCFS returns "." and ".." entries at the beginning of subdirectory listings
         if (has_subdir) {
             if (count < maxent && wildcard_match(pat, ".")) {
-                write_mc_dirent(ctx.mem, table + static_cast<uint32_t>(count) * 64u, ".", true, 0u);
+                write_mc_dirent(ctx.mem, table + static_cast<uint32_t>(count) * 64u, ".", true, 0u, dir_path);
                 ++count;
             }
             if (count < maxent && wildcard_match(pat, "..")) {
-                write_mc_dirent(ctx.mem, table + static_cast<uint32_t>(count) * 64u, "..", true, 0u);
+                write_mc_dirent(ctx.mem, table + static_cast<uint32_t>(count) * 64u, "..", true, 0u,
+                                dir_path.parent_path());
                 ++count;
             }
         }
@@ -403,7 +500,7 @@ void hle_sceMcGetDir(CpuContext& ctx) {
             if (!wildcard_match(pat, fname)) continue;
             bool is_dir = ent.is_directory(ec);
             uint32_t fsz = is_dir ? 0u : static_cast<uint32_t>(ent.file_size(ec));
-            write_mc_dirent(ctx.mem, table + static_cast<uint32_t>(count) * 64u, fname, is_dir, fsz);
+            write_mc_dirent(ctx.mem, table + static_cast<uint32_t>(count) * 64u, fname, is_dir, fsz, ent.path());
             ++count;
         }
     }
